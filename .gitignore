@@ -21,6 +21,8 @@ build/
 *.sqlite3
 *.sql
 *.pem
+# Versioned SQL migrations (tracked)
+!packages/database/migrations/*.sql
 *.key
 *.crt
 *.p12

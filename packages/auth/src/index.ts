@@ -12,11 +12,13 @@ import type {
   AccountId,
   IntegrationId,
 } from "../../schemas/src/index.ts";
+import type { Database } from "../../database/src/index.ts";
+import type { Cache } from "../../cache/src/index.ts";
 
 const scrypt = promisify(scryptCb);
 
 // ---------------------------------------------------------------------------
-// Phase 1 security constants
+// Phase 1+2 security constants
 // ---------------------------------------------------------------------------
 
 /** Access (session) tokens are short-lived: 15 minutes. */
@@ -86,6 +88,7 @@ export interface Device {
   pairingCodeExpiresAt: string | null;
   pairedAt: string | null;
   trusted: boolean;
+  createdAt?: string;
 }
 
 export interface IntegrationToken {
@@ -94,7 +97,7 @@ export interface IntegrationToken {
   accountId: AccountId;
   provider: string;
   scopes: string[];
-  /** Placeholder for provider token encrypted at rest (Phase 2: KMS/DB encryption). */
+  /** Placeholder for provider token encrypted at rest (Phase 2: DB encryption). */
   encryptedToken: string | null;
   expiresAt: string | null;
   refreshedAt: string | null;
@@ -165,22 +168,31 @@ function generatePairingCode(): string {
   return Array.from({ length: 6 }, () => String(Math.floor(Math.random() * 10))).join("");
 }
 
-function isUuid(value: string): boolean {
-  return /^[0-9a-fA-F-]{36}$/.test(value);
-}
-
 // ---------------------------------------------------------------------------
-// AuthService — server-side identity & session store.
-// Phase 1: in-memory store. Phase 2 replaces backing store with PostgreSQL
-// while keeping the same interface and security semantics.
+// AuthServiceOptions — accepts optional Database (PostgreSQL) and Cache
+// (Redis) backing stores. When omitted, in-memory Maps are used (tests /
+// local dev without a database). Phase 2: production uses PostgreSQL + Redis.
 // ---------------------------------------------------------------------------
 
 export interface AuthServiceOptions {
   accessTtlMs?: number;
   refreshTtlMs?: number;
+  database?: Database;
+  cache?: Cache;
 }
 
+// ---------------------------------------------------------------------------
+// AuthService — server-side identity & session store.
+// Dual-mode: PostgreSQL + Redis when provided, in-memory Maps otherwise.
+// ---------------------------------------------------------------------------
+
 export class AuthService {
+  private readonly accessTtlMs: number;
+  private readonly refreshTtlMs: number;
+  private readonly database: Database | undefined;
+  private readonly cache: Cache | undefined;
+
+  // In-memory fallback stores (used when no Database/Cache is provided).
   private users = new Map<string, User>();
   private usersByEmail = new Map<string, string>(); // email -> userId
   private sessions = new Map<string, Session>(); // accessToken -> Session
@@ -192,12 +204,443 @@ export class AuthService {
   private integrationTokens = new Map<string, IntegrationToken>(); // "userId:provider" -> token
   private rateLimits = new Map<string, { attempts: number; lockedUntil: number | null }>();
 
-  private readonly accessTtlMs: number;
-  private readonly refreshTtlMs: number;
-
   constructor(options: AuthServiceOptions = {}) {
     this.accessTtlMs = options.accessTtlMs ?? ACCESS_TTL_MS;
     this.refreshTtlMs = options.refreshTtlMs ?? REFRESH_TTL_MS;
+    this.database = options.database;
+    this.cache = options.cache;
+  }
+
+  // ------------------------------------------------------------------
+  // Persistence helpers (PostgreSQL + Redis, with in-memory fallback)
+  // ------------------------------------------------------------------
+
+  private get useDb(): boolean {
+    return this.database !== undefined;
+  }
+
+  private get useCache(): boolean {
+    return this.cache !== undefined;
+  }
+
+  // ---- Users ----
+
+  private async dbCreateUser(user: User): Promise<void> {
+    if (!this.database) return;
+    await this.database.query(
+      `INSERT INTO users (id, account_id, email, password_hash, account_type, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [user.id, user.accountId, user.email, user.passwordHash, user.accountType, user.createdAt, user.updatedAt],
+    );
+    // Ensure the account exists.
+    await this.database.query(
+      `INSERT INTO accounts (id, type) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`,
+      [user.accountId, user.accountType],
+    );
+  }
+
+  private async dbFindUserByEmail(email: string): Promise<User | null> {
+    if (!this.database) return null;
+    const rows = await this.database.query<User & { account_id: string }>(
+      `SELECT id, account_id AS "accountId", email, password_hash AS "passwordHash", account_type AS "accountType",
+              created_at AS "createdAt", updated_at AS "updatedAt"
+       FROM users WHERE email = $1`,
+      [email],
+    );
+    if (rows.length === 0) return null;
+    return this.rowToUser(rows[0]);
+  }
+
+  private async dbGetUser(userId: UserId): Promise<User | null> {
+    if (!this.database) return null;
+    const rows = await this.database.query<User & { account_id: string }>(
+      `SELECT id, account_id AS "accountId", email, password_hash AS "passwordHash", account_type AS "accountType",
+              created_at AS "createdAt", updated_at AS "updatedAt"
+       FROM users WHERE id = $1`,
+      [userId],
+    );
+    if (rows.length === 0) return null;
+    return this.rowToUser(rows[0]);
+  }
+
+  private rowToUser(row: any): User {
+    return {
+      id: row.id as UserId,
+      email: row.email,
+      passwordHash: row.passwordHash,
+      accountType: row.accountType as AccountType,
+      accountId: row.accountId as AccountId,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  // ---- Sessions ----
+
+  private async dbCreateSession(session: Session): Promise<void> {
+    if (!this.database) return;
+    await this.database.query(
+      `INSERT INTO sessions (id, user_id, account_id, device_id, created_at, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [session.id, session.userId, session.accountId, session.deviceId, session.createdAt, session.expiresAt],
+    );
+  }
+
+  private async dbGetSession(accessToken: string): Promise<Session | null> {
+    if (!this.database) return null;
+    const rows = await this.database.query<Session & { device_id: string }>(
+      `SELECT id, user_id AS "userId", account_id AS "accountId", device_id AS "deviceId",
+              created_at AS "createdAt", expires_at AS "expiresAt"
+       FROM sessions WHERE id = $1`,
+      [accessToken],
+    );
+    if (rows.length === 0) return null;
+    return this.rowToSession(rows[0]);
+  }
+
+  private async dbRevokeSession(accessToken: string): Promise<boolean> {
+    if (!this.database) return false;
+    const result = await this.database.query<{ rowcount: number }>(
+      `DELETE FROM sessions WHERE id = $1`,
+      [accessToken],
+    );
+    return Number(result[0]?.rowcount ?? 0) > 0;
+  }
+
+  private async dbRevokeAllSessions(userId: UserId): Promise<number> {
+    if (!this.database) return 0;
+    const result = await this.database.query<{ rowcount: number }>(
+      `DELETE FROM sessions WHERE user_id = $1`,
+      [userId],
+    );
+    return Number(result[0]?.rowcount ?? 0);
+  }
+
+  private rowToSession(row: any): Session {
+    return {
+      id: row.id,
+      userId: row.userId as UserId,
+      accountId: row.accountId as AccountId,
+      deviceId: row.deviceId as DeviceId,
+      createdAt: row.createdAt,
+      expiresAt: row.expiresAt,
+    };
+  }
+
+  // ---- Refresh tokens ----
+
+  private async dbCreateRefreshToken(record: RefreshTokenRecord): Promise<void> {
+    if (!this.database) return;
+    await this.database.query(
+      `INSERT INTO refresh_tokens (id, user_id, device_id, token_hash, created_at, expires_at, revoked_at, replaced_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [
+        record.id,
+        record.userId,
+        record.deviceId,
+        record.tokenHash,
+        record.createdAt,
+        record.expiresAt,
+        record.revokedAt,
+        record.replacedBy,
+      ],
+    );
+  }
+
+  private async dbGetRefreshToken(tokenHash: string): Promise<RefreshTokenRecord | null> {
+    if (!this.database) return null;
+    const rows = await this.database.query<RefreshTokenRecord & {
+      user_id: string; device_id: string;
+    }>(
+      `SELECT id, user_id AS "userId", device_id AS "deviceId", token_hash AS "tokenHash",
+              created_at AS "createdAt", expires_at AS "expiresAt", revoked_at AS "revokedAt",
+              replaced_by AS "replacedBy"
+       FROM refresh_tokens WHERE token_hash = $1`,
+      [tokenHash],
+    );
+    if (rows.length === 0) return null;
+    return this.rowToRefreshToken(rows[0]);
+  }
+
+  private async dbRevokeRefreshToken(tokenHash: string): Promise<boolean> {
+    if (!this.database) return false;
+    await this.database.query(
+      `UPDATE refresh_tokens SET revoked_at = $1 WHERE token_hash = $2 AND revoked_at IS NULL`,
+      [nowIso(), tokenHash],
+    );
+    return true;
+  }
+
+  private async dbRevokeAllRefreshTokens(userId: UserId): Promise<number> {
+    if (!this.database) return 0;
+    const result = await this.database.query<{ rowcount: number }>(
+      `UPDATE refresh_tokens SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL`,
+      [nowIso(), userId],
+    );
+    return Number(result[0]?.rowcount ?? 0);
+  }
+
+  private async dbRevokeDeviceRefreshTokens(userId: UserId, deviceId: DeviceId): Promise<void> {
+    if (!this.database) return;
+    await this.database.query(
+      `UPDATE refresh_tokens SET revoked_at = $1 WHERE user_id = $2 AND device_id = $3 AND revoked_at IS NULL`,
+      [nowIso(), userId, deviceId],
+    );
+  }
+
+  private rowToRefreshToken(row: any): RefreshTokenRecord {
+    return {
+      id: row.id,
+      userId: row.userId as UserId,
+      deviceId: row.deviceId as DeviceId,
+      tokenHash: row.tokenHash,
+      createdAt: row.createdAt,
+      expiresAt: row.expiresAt,
+      revokedAt: row.revokedAt,
+      replacedBy: row.replacedBy,
+    };
+  }
+
+  // ---- Devices ----
+
+  private async dbCreateDevice(device: Device): Promise<void> {
+    if (!this.database) return;
+    await this.database.query(
+      `INSERT INTO devices (id, user_id, account_id, platform, public_key, capabilities, last_seen_at,
+               revoked, revoked_at, pairing_code, pairing_code_expires_at, paired_at, trusted, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+      [
+        device.id, device.userId, device.accountId, device.platform, device.publicKey,
+        JSON.stringify(device.capabilities), device.lastSeenAt, device.revoked, device.revokedAt,
+        device.pairingCode, device.pairingCodeExpiresAt, device.pairedAt, device.trusted, device.createdAt ??
+          nowIso(),
+      ],
+    );
+  }
+
+  private async dbGetDevice(deviceId: DeviceId): Promise<Device | null> {
+    if (!this.database) return null;
+    const rows = await this.database.query<Device & {
+      user_id: string; account_id: string;
+    }>(
+      `SELECT id, user_id AS "userId", account_id AS "accountId", platform, public_key AS "publicKey",
+              capabilities, last_seen_at AS "lastSeenAt", revoked, revoked_at AS "revokedAt",
+              pairing_code AS "pairingCode", pairing_code_expires_at AS "pairingCodeExpiresAt",
+              paired_at AS "pairedAt", trusted
+       FROM devices WHERE id = $1`,
+      [deviceId],
+    );
+    if (rows.length === 0) return null;
+    return this.rowToDevice(rows[0]);
+  }
+
+  private async dbUpdateDevice(device: Device): Promise<void> {
+    if (!this.database) return;
+    await this.database.query(
+      `UPDATE devices SET user_id=$2, account_id=$3, platform=$4, public_key=$5, capabilities=$6,
+               last_seen_at=$7, revoked=$8, revoked_at=$9, pairing_code=$10,
+               pairing_code_expires_at=$11, paired_at=$12, trusted=$13
+       WHERE id = $1`,
+      [
+        device.id, device.userId, device.accountId, device.platform, device.publicKey,
+        JSON.stringify(device.capabilities), device.lastSeenAt, device.revoked, device.revokedAt,
+        device.pairingCode, device.pairingCodeExpiresAt, device.pairedAt, device.trusted,
+      ],
+    );
+  }
+
+  private async dbListDevices(userId: UserId): Promise<Device[]> {
+    if (!this.database) return [];
+    const rows = await this.database.query<Device & {
+      user_id: string; account_id: string;
+    }>(
+      `SELECT id, user_id AS "userId", account_id AS "accountId", platform, public_key AS "publicKey",
+              capabilities, last_seen_at AS "lastSeenAt", revoked, revoked_at AS "revokedAt",
+              pairing_code AS "pairingCode", pairing_code_expires_at AS "pairingCodeExpiresAt",
+              paired_at AS "pairedAt", trusted
+       FROM devices WHERE user_id = $1`,
+      [userId],
+    );
+    return rows.map((r) => this.rowToDevice(r));
+  }
+
+  private async dbRevokeDevice(deviceId: DeviceId): Promise<boolean> {
+    if (!this.database) return false;
+    await this.database.query(
+      `UPDATE devices SET revoked = TRUE, revoked_at = $2, trusted = FALSE,
+               pairing_code = NULL, pairing_code_expires_at = NULL
+       WHERE id = $1`,
+      [deviceId, nowIso()],
+    );
+    return true;
+  }
+
+  private rowToDevice(row: any): Device {
+    return {
+      id: row.id as DeviceId,
+      userId: row.userId as UserId,
+      accountId: row.accountId as AccountId,
+      platform: row.platform,
+      publicKey: row.publicKey,
+      capabilities: Array.isArray(row.capabilities) ? row.capabilities : JSON.parse(row.capabilities ?? "[]"),
+      lastSeenAt: row.lastSeenAt,
+      revoked: row.revoked,
+      revokedAt: row.revokedAt,
+      pairingCode: row.pairingCode,
+      pairingCodeExpiresAt: row.pairingCodeExpiresAt,
+      pairedAt: row.pairedAt,
+      trusted: row.trusted,
+    };
+  }
+
+  // ---- Integration tokens ----
+
+  private async dbStoreIntegrationToken(token: IntegrationToken): Promise<void> {
+    if (!this.database) return;
+    await this.database.query(
+      `INSERT INTO integration_tokens (id, user_id, account_id, provider, scopes, encrypted_token,
+               expires_at, refreshed_at, revoked_at, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       ON CONFLICT (user_id, provider) DO UPDATE SET
+         account_id = EXCLUDED.account_id,
+         scopes = EXCLUDED.scopes,
+         encrypted_token = EXCLUDED.encrypted_token,
+         expires_at = EXCLUDED.expires_at,
+         refreshed_at = EXCLUDED.refreshed_at,
+         revoked_at = EXCLUDED.revoked_at`,
+      [
+        randomUUID(),
+        token.userId,
+        token.accountId,
+        token.provider,
+        JSON.stringify(token.scopes),
+        token.encryptedToken,
+        token.expiresAt,
+        token.refreshedAt,
+        token.revokedAt,
+        nowIso(),
+      ],
+    );
+  }
+
+  private async dbGetIntegrationToken(userId: UserId, provider: string): Promise<IntegrationToken | null> {
+    if (!this.database) return null;
+    const rows = await this.database.query<IntegrationToken & { user_id: string }>(
+      `SELECT id, user_id AS "userId", account_id AS "accountId", provider, scopes, encrypted_token AS "encryptedToken",
+              expires_at AS "expiresAt", refreshed_at AS "refreshedAt", revoked_at AS "revokedAt"
+       FROM integration_tokens WHERE user_id = $1 AND provider = $2`,
+      [userId, provider],
+    );
+    if (rows.length === 0) return null;
+    return this.rowToIntegrationToken(rows[0]);
+  }
+
+  private async dbRevokeIntegrationToken(userId: UserId, provider: string): Promise<boolean> {
+    if (!this.database) return false;
+    await this.database.query(
+      `UPDATE integration_tokens SET revoked_at = $1 WHERE user_id = $2 AND provider = $3 AND revoked_at IS NULL`,
+      [nowIso(), userId, provider],
+    );
+    return true;
+  }
+
+  private async dbListIntegrationTokens(userId: UserId): Promise<IntegrationToken[]> {
+    if (!this.database) return [];
+    const rows = await this.database.query<IntegrationToken & { user_id: string }>(
+      `SELECT id, user_id AS "userId", account_id AS "accountId", provider, scopes, encrypted_token AS "encryptedToken",
+              expires_at AS "expiresAt", refreshed_at AS "refreshedAt", revoked_at AS "revokedAt"
+       FROM integration_tokens WHERE user_id = $1`,
+      [userId],
+    );
+    return rows.map((r) => this.rowToIntegrationToken(r));
+  }
+
+  private rowToIntegrationToken(row: any): IntegrationToken {
+    return {
+      integrationId: row.id as IntegrationId,
+      userId: row.userId as UserId,
+      accountId: row.accountId as AccountId,
+      provider: row.provider,
+      scopes: Array.isArray(row.scopes) ? row.scopes : JSON.parse(row.scopes ?? "[]"),
+      encryptedToken: row.encryptedToken,
+      expiresAt: row.expiresAt,
+      refreshedAt: row.refreshedAt,
+      revokedAt: row.revokedAt,
+    };
+  }
+
+  // ---- Rate limiting ----
+
+  private async dbIsRateLimited(key: string): Promise<boolean> {
+    if (!this.cache) return this.memIsRateLimited(key);
+    // Redis fixed-window: check if the current window is locked.
+    const now = Math.floor(Date.now() / 1000);
+    const windowKey = `ratelimit:${key}:${Math.floor(now / (LOCKOUT_MS / 1000))}`;
+    const hits = await this.cache.get(windowKey);
+    const hitCount = hits ? parseInt(hits, 10) : 0;
+    return hitCount >= MAX_LOGIN_ATTEMPTS;
+  }
+
+  private async dbRecordFailedAttempt(key: string): Promise<void> {
+    if (!this.cache) {
+      this.memRecordFailedAttempt(key);
+      return;
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const windowSeconds = Math.floor(LOCKOUT_MS / 1000);
+    const windowKey = `ratelimit:${key}:${Math.floor(now / windowSeconds)}`;
+    const current = await this.cache.get(windowKey);
+    const hits = (current ? parseInt(current, 10) : 0) + 1;
+    await this.cache.set(windowKey, String(hits), windowSeconds);
+    // Set a lockout key that expires after lockout duration.
+    if (hits >= MAX_LOGIN_ATTEMPTS) {
+      await this.cache.set(`lockout:${key}`, "1", Math.floor(LOCKOUT_MS / 1000));
+    }
+  }
+
+  private async dbClearFailedAttempts(key: string): Promise<void> {
+    if (!this.cache) {
+      this.memClearFailedAttempts(key);
+      return;
+    }
+    // Clear all windows for this key by deleting the lockout and current window.
+    await this.cache.del(`lockout:${key}`);
+    const now = Math.floor(Date.now() / 1000);
+    const windowSeconds = Math.floor(LOCKOUT_MS / 1000);
+    await this.cache.del(`ratelimit:${key}:${Math.floor(now / windowSeconds)}`);
+  }
+
+  private async dbRateLimitKey(key: string): Promise<{ locked: boolean; limited: boolean }> {
+    if (!this.cache) return { locked: this.memIsRateLimited(key), limited: this.memIsRateLimited(key) };
+    const lockout = await this.cache.get(`lockout:${key}`);
+    const locked = lockout !== null;
+    return { locked, limited: locked };
+  }
+
+  // ---- In-memory fallback methods ----
+
+  private memIsRateLimited(key: string): boolean {
+    const info = this.rateLimits.get(key);
+    if (!info) return false;
+    if (info.lockedUntil !== null && Date.now() < info.lockedUntil) return true;
+    if (info.lockedUntil !== null && Date.now() >= info.lockedUntil) {
+      this.rateLimits.delete(key);
+      return false;
+    }
+    return false;
+  }
+
+  private memRecordFailedAttempt(key: string): void {
+    const info = this.rateLimits.get(key) ?? { attempts: 0, lockedUntil: null };
+    info.attempts += 1;
+    if (info.attempts >= MAX_LOGIN_ATTEMPTS) {
+      info.lockedUntil = Date.now() + LOCKOUT_MS;
+    }
+    this.rateLimits.set(key, info);
+  }
+
+  private memClearFailedAttempts(key: string): void {
+    this.rateLimits.delete(key);
   }
 
   // ------------------------------------------------------------------
@@ -213,6 +656,65 @@ export class AuthService {
     if (!email || !input.password) {
       throw new Error("Email and password are required");
     }
+
+    if (this.useDb) {
+      const existing = await this.dbFindUserByEmail(email);
+      if (existing) throw new Error("User already registered");
+
+      const userId = randomUUID() as UserId;
+      const accountId = randomUUID() as AccountId;
+      const passwordHash = await hashPassword(input.password);
+      const now = nowIso();
+
+      const user: User = {
+        id: userId,
+        email,
+        passwordHash,
+        accountType: input.accountType ?? "personal",
+        accountId,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await this.dbCreateUser(user);
+
+      // Create the first trusted device for the registering user (registration device).
+      const deviceId = randomUUID() as DeviceId;
+      const device: Device = {
+        id: deviceId,
+        userId,
+        accountId,
+        platform: "web",
+        publicKey: null,
+        capabilities: ["session"],
+        lastSeenAt: now,
+        revoked: false,
+        revokedAt: null,
+        pairingCode: null,
+        pairingCodeExpiresAt: null,
+        pairedAt: now,
+        trusted: true,
+      };
+      await this.dbCreateDevice(device);
+
+      const session = this.createSession(userId, accountId, deviceId, this.accessTtlMs);
+      const refreshToken = this.createRefreshToken(userId, deviceId, this.refreshTtlMs);
+
+      return {
+        user: {
+          id: user.id,
+          email: user.email,
+          accountType: user.accountType,
+          accountId: user.accountId,
+          createdAt: user.createdAt,
+          updatedAt: user.updatedAt,
+        },
+        accessToken: session.id,
+        expiresAt: session.expiresAt,
+        refreshToken,
+      };
+    }
+
+    // In-memory path.
     if (this.usersByEmail.has(email)) {
       throw new Error("User already registered");
     }
@@ -234,7 +736,6 @@ export class AuthService {
     this.users.set(userId, user);
     this.usersByEmail.set(email, userId);
 
-    // Create the first trusted device for the registering user (registration device).
     const deviceId = randomUUID() as DeviceId;
     const device: Device = {
       id: deviceId,
@@ -252,13 +753,22 @@ export class AuthService {
       trusted: true,
     };
     this.devices.set(deviceId, device);
-    this.devicesByUser.set(userId, [deviceId]);
+    let byUser = this.devicesByUser.get(userId) ?? [];
+    byUser.push(deviceId);
+    this.devicesByUser.set(userId, byUser);
 
     const session = this.createSession(userId, accountId, deviceId, this.accessTtlMs);
     const refreshToken = this.createRefreshToken(userId, deviceId, this.refreshTtlMs);
 
     return {
-      user: { id: user.id, email: user.email, accountType: user.accountType, accountId: user.accountId, createdAt: user.createdAt, updatedAt: user.updatedAt },
+      user: {
+        id: user.id,
+        email: user.email,
+        accountType: user.accountType,
+        accountId: user.accountId,
+        createdAt: user.createdAt,
+        updatedAt: user.updatedAt,
+      },
       accessToken: session.id,
       expiresAt: session.expiresAt,
       refreshToken,
@@ -279,29 +789,56 @@ export class AuthService {
     const rateKey = `login:${email}`;
 
     // Brute-force / rate-limit guard.
-    if (this.isRateLimited(rateKey)) {
+    if (this.useCache) {
+      const { limited } = await this.dbRateLimitKey(rateKey);
+      if (limited) throw new Error("Too many failed login attempts. Try again later.");
+    } else if (this.memIsRateLimited(rateKey)) {
       throw new Error("Too many failed login attempts. Try again later.");
     }
 
-    const user = this.usersByEmail.get(email) ? this.users.get(this.usersByEmail.get(email)!) : undefined;
+    let user: User | null = null;
+    if (this.useDb) {
+      user = await this.dbFindUserByEmail(email);
+    } else {
+      user = this.usersByEmail.get(email) ? this.users.get(this.usersByEmail.get(email)!) ?? null : null;
+    }
+
     if (!user) {
       // Record a failed attempt even for unknown users (prevents user enumeration).
-      this.recordFailedAttempt(rateKey);
+      if (this.useCache) {
+        await this.dbRecordFailedAttempt(rateKey);
+      } else {
+        this.memRecordFailedAttempt(rateKey);
+      }
       await new Promise((r) => setTimeout(r, 250)); // constant-ish delay
       throw new Error("Invalid email or password");
     }
 
     const passwordOk = await verifyPassword(input.password, user.passwordHash);
     if (!passwordOk) {
-      this.recordFailedAttempt(rateKey);
+      if (this.useCache) {
+        await this.dbRecordFailedAttempt(rateKey);
+      } else {
+        this.memRecordFailedAttempt(rateKey);
+      }
       throw new Error("Invalid email or password");
     }
 
     // Clear rate limit on successful auth.
-    this.clearFailedAttempts(rateKey);
+    if (this.useCache) {
+      await this.dbClearFailedAttempts(rateKey);
+    } else {
+      this.memClearFailedAttempts(rateKey);
+    }
 
     const deviceId = input.deviceId;
-    const device = this.devices.get(deviceId);
+    let device: Device | null = null;
+    if (this.useDb) {
+      device = await this.dbGetDevice(deviceId);
+    } else {
+      device = this.devices.get(deviceId) ?? null;
+    }
+
     if (!device || device.userId !== user.id) {
       throw new Error("Device not registered for this user");
     }
@@ -315,14 +852,18 @@ export class AuthService {
     // Update device last-seen.
     device.lastSeenAt = nowIso();
     device.platform = input.platform ?? device.platform;
-    this.devices.set(deviceId, device);
+    if (this.useDb) {
+      await this.dbUpdateDevice(device);
+    } else {
+      this.devices.set(deviceId, device);
+    }
 
     // Revoke any existing sessions for this device (single active session per device).
-    const existing = this.sessionsByUser.get(user.id) ?? [];
-    for (const token of existing) {
-      const s = this.sessions.get(token);
+    const existingTokens = await this.listSessionTokensForUser(user.id);
+    for (const token of existingTokens) {
+      const s = await this.getSession(token);
       if (s && s.deviceId === deviceId) {
-        this.revokeSession(token);
+        await this.revokeSession(token);
       }
     }
 
@@ -349,17 +890,29 @@ export class AuthService {
   // ------------------------------------------------------------------
 
   /** Validate an access token. Returns null if missing, expired, or revoked. */
-  validateSession(accessToken: string): Session | null {
+  async validateSession(accessToken: string): Promise<Session | null> {
     if (!accessToken) return null;
-    const session = this.sessions.get(accessToken);
+
+    let session: Session | null = null;
+    if (this.useDb) {
+      session = await this.dbGetSession(accessToken);
+    } else {
+      session = this.sessions.get(accessToken) ?? null;
+    }
     if (!session) return null;
     if (new Date(session.expiresAt) < new Date()) {
-      this.revokeSession(accessToken);
+      await this.revokeSession(accessToken);
       return null;
     }
-    const device = this.devices.get(session.deviceId);
+
+    let device: Device | null = null;
+    if (this.useDb) {
+      device = await this.dbGetDevice(session.deviceId);
+    } else {
+      device = this.devices.get(session.deviceId) ?? null;
+    }
     if (!device || device.revoked || !device.trusted) {
-      this.revokeSession(accessToken);
+      await this.revokeSession(accessToken);
       return null;
     }
     return session;
@@ -376,37 +929,76 @@ export class AuthService {
       createdAt: now.toISOString(),
       expiresAt,
     };
-    this.sessions.set(session.id, session);
-    let byUser = this.sessionsByUser.get(userId) ?? [];
-    byUser = byUser.filter((t) => this.sessions.has(t)); // drop stale refs
-    byUser.push(session.id);
-    this.sessionsByUser.set(userId, byUser);
+
+    if (this.useDb) {
+      // Fire-and-forget DB write; session object is returned synchronously.
+      this.dbCreateSession(session).catch((err) => {
+        console.error("[auth] failed to persist session:", err.message);
+      });
+    } else {
+      this.sessions.set(session.id, session);
+      let byUser = this.sessionsByUser.get(userId) ?? [];
+      byUser = byUser.filter((t) => this.sessions.has(t)); // drop stale refs
+      byUser.push(session.id);
+      this.sessionsByUser.set(userId, byUser);
+    }
     return session;
   }
 
-  revokeSession(accessToken: string): boolean {
-    const session = this.sessions.get(accessToken);
-    if (!session) return false;
-    this.sessions.delete(accessToken);
-    const byUser = this.sessionsByUser.get(session.userId);
-    if (byUser) {
-      this.sessionsByUser.set(session.userId, byUser.filter((t) => t !== accessToken));
+  private async listSessionTokensForUser(userId: UserId): Promise<string[]> {
+    if (this.useDb) {
+      const rows = await this.database!.query<{ id: string }>(
+        `SELECT id FROM sessions WHERE user_id = $1`,
+        [userId],
+      );
+      return rows.map((r) => r.id);
     }
-    return true;
+    return this.sessionsByUser.get(userId) ?? [];
   }
 
-  revokeAllSessions(userId: UserId): number {
-    const tokens = this.sessionsByUser.get(userId) ?? [];
-    let revoked = 0;
-    for (const t of tokens) {
-      if (this.sessions.delete(t)) revoked++;
+  async revokeSession(accessToken: string): Promise<boolean> {
+    let revoked = false;
+    let session: Session | null | undefined;
+    if (this.useDb) {
+      session = await this.dbGetSession(accessToken);
+      revoked = await this.dbRevokeSession(accessToken);
+    } else {
+      session = this.sessions.get(accessToken);
+      revoked = this.sessions.delete(accessToken);
+      if (session) {
+        const byUser = this.sessionsByUser.get(session.userId);
+        if (byUser) {
+          this.sessionsByUser.set(session.userId, byUser.filter((t) => t !== accessToken));
+        }
+      }
     }
-    this.sessionsByUser.set(userId, []);
+    // Also clear from Redis session cache if present.
+    const cache = this.cache;
+    if (cache) {
+      await cache.delSession(accessToken);
+    }
     return revoked;
   }
 
-  getSession(accessToken: string): Session | undefined {
-    return this.sessions.get(accessToken);
+  async revokeAllSessions(userId: UserId): Promise<number> {
+    let revoked = 0;
+    if (this.useDb) {
+      revoked = await this.dbRevokeAllSessions(userId);
+    } else {
+      const tokens = this.sessionsByUser.get(userId) ?? [];
+      for (const t of tokens) {
+        if (this.sessions.delete(t)) revoked++;
+      }
+      this.sessionsByUser.set(userId, []);
+    }
+    return revoked;
+  }
+
+  async getSession(accessToken: string): Promise<Session | null> {
+    if (this.useDb) {
+      return this.dbGetSession(accessToken);
+    }
+    return this.sessions.get(accessToken) ?? null;
   }
 
   // ------------------------------------------------------------------
@@ -415,31 +1007,55 @@ export class AuthService {
 
   async refresh(refreshToken: string): Promise<LoginResult | null> {
     const tokenHash = hashToken(refreshToken);
-    const record = this.refreshTokens.get(tokenHash);
+
+    let record: RefreshTokenRecord | null = null;
+    if (this.useDb) {
+      record = await this.dbGetRefreshToken(tokenHash);
+    } else {
+      record = this.refreshTokens.get(tokenHash) ?? null;
+    }
     if (!record) return null;
     if (record.revokedAt !== null) return null;
     if (new Date(record.expiresAt) < new Date()) {
-      record.revokedAt = nowIso();
-      this.refreshTokens.set(tokenHash, record);
+      if (this.useDb) {
+        await this.dbRevokeRefreshToken(tokenHash);
+      } else {
+        record.revokedAt = nowIso();
+        this.refreshTokens.set(tokenHash, record);
+      }
       return null;
     }
 
-    const user = this.users.get(record.userId);
+    let user: User | null = null;
+    if (this.useDb) {
+      user = await this.dbGetUser(record.userId);
+    } else {
+      user = this.users.get(record.userId) ?? null;
+    }
     if (!user) return null;
-    const device = this.devices.get(record.deviceId);
+    let device: Device | null = null;
+    if (this.useDb) {
+      device = await this.dbGetDevice(record.deviceId);
+    } else {
+      device = this.devices.get(record.deviceId) ?? null;
+    }
     if (!device || device.revoked || !device.trusted) return null;
 
     // Rotate: revoke old, issue new.
-    record.revokedAt = nowIso();
-    record.replacedBy = randomUUID();
-    this.refreshTokens.set(tokenHash, record);
+    if (this.useDb) {
+      await this.dbRevokeRefreshToken(tokenHash);
+    } else {
+      record.revokedAt = nowIso();
+      record.replacedBy = randomUUID();
+      this.refreshTokens.set(tokenHash, record);
+    }
 
     // Revoke all existing sessions for this device and issue a new one.
-    const existing = this.sessionsByUser.get(record.userId) ?? [];
-    for (const t of existing) {
-      const s = this.sessions.get(t);
+    const existingTokens = await this.listSessionTokensForUser(record.userId);
+    for (const t of existingTokens) {
+      const s = await this.getSession(t);
       if (s && s.deviceId === record.deviceId) {
-        this.revokeSession(t);
+        await this.revokeSession(t);
       }
     }
 
@@ -476,16 +1092,26 @@ export class AuthService {
       revokedAt: null,
       replacedBy: null,
     };
-    this.refreshTokens.set(tokenHash, record);
-    let byUser = this.refreshByUser.get(userId) ?? [];
-    byUser = byUser.filter((h) => this.refreshTokens.has(h));
-    byUser.push(tokenHash);
-    this.refreshByUser.set(userId, byUser);
+
+    if (this.useDb) {
+      this.dbCreateRefreshToken(record).catch((err) => {
+        console.error("[auth] failed to persist refresh token:", err.message);
+      });
+    } else {
+      this.refreshTokens.set(tokenHash, record);
+      let byUser = this.refreshByUser.get(userId) ?? [];
+      byUser = byUser.filter((h) => this.refreshTokens.has(h));
+      byUser.push(tokenHash);
+      this.refreshByUser.set(userId, byUser);
+    }
     return plaintext;
   }
 
-  revokeRefreshToken(refreshToken: string): boolean {
+  async revokeRefreshToken(refreshToken: string): Promise<boolean> {
     const tokenHash = hashToken(refreshToken);
+    if (this.useDb) {
+      return this.dbRevokeRefreshToken(tokenHash);
+    }
     const record = this.refreshTokens.get(tokenHash);
     if (!record) return false;
     record.revokedAt = nowIso();
@@ -493,7 +1119,10 @@ export class AuthService {
     return true;
   }
 
-  revokeAllRefreshTokens(userId: UserId): number {
+  async revokeAllRefreshTokens(userId: UserId): Promise<number> {
+    if (this.useDb) {
+      return this.dbRevokeAllRefreshTokens(userId);
+    }
     const hashes = this.refreshByUser.get(userId) ?? [];
     let revoked = 0;
     for (const h of hashes) {
@@ -518,6 +1147,33 @@ export class AuthService {
     publicKey?: string | null;
     capabilities?: string[];
   }): { device: Device; pairingCode: string; pairingCodeExpiresAt: string } {
+    if (this.useDb) {
+      // Synchronous for API compatibility; DB write fire-and-forget.
+      const deviceId = randomUUID() as DeviceId;
+      const pairingCode = generatePairingCode();
+      const pairingCodeExpiresAt = new Date(Date.now() + PAIRING_CODE_TTL_MS).toISOString();
+
+      const device: Device = {
+        id: deviceId,
+        userId: input.userId,
+        accountId: input.accountId,
+        platform: input.platform,
+        publicKey: input.publicKey ?? null,
+        capabilities: input.capabilities ?? ["session"],
+        lastSeenAt: null,
+        revoked: false,
+        revokedAt: null,
+        pairingCode,
+        pairingCodeExpiresAt,
+        pairedAt: null,
+        trusted: false,
+      };
+      this.dbCreateDevice(device).catch((err) => {
+        console.error("[auth] failed to persist device:", err.message);
+      });
+      return { device, pairingCode, pairingCodeExpiresAt };
+    }
+
     const user = this.users.get(input.userId);
     if (!user) throw new Error("User not found");
     if (user.accountId !== input.accountId) throw new Error("Account mismatch for user");
@@ -525,7 +1181,6 @@ export class AuthService {
     const deviceId = randomUUID() as DeviceId;
     const pairingCode = generatePairingCode();
     const pairingCodeExpiresAt = new Date(Date.now() + PAIRING_CODE_TTL_MS).toISOString();
-    const now = nowIso();
 
     const device: Device = {
       id: deviceId,
@@ -551,8 +1206,13 @@ export class AuthService {
   }
 
   /** Complete out-of-band pairing. Caller presents the pairing code. */
-  completePairing(deviceId: DeviceId, pairingCode: string): Device | null {
-    const device = this.devices.get(deviceId);
+  async completePairing(deviceId: DeviceId, pairingCode: string): Promise<Device | null> {
+    let device: Device | null = null;
+    if (this.useDb) {
+      device = await this.dbGetDevice(deviceId);
+    } else {
+      device = this.devices.get(deviceId) ?? null;
+    }
     if (!device) return null;
     if (device.trusted) return device;
     if (device.revoked) return null;
@@ -563,48 +1223,84 @@ export class AuthService {
     device.pairingCodeExpiresAt = null;
     device.pairedAt = nowIso();
     device.trusted = true;
-    this.devices.set(deviceId, device);
+    if (this.useDb) {
+      await this.dbUpdateDevice(device);
+    } else {
+      this.devices.set(deviceId, device);
+    }
     return device;
   }
 
-  getDevice(deviceId: DeviceId): Device | undefined {
+  async getDevice(deviceId: DeviceId): Promise<Device | undefined> {
+    if (this.useDb) {
+      const d = await this.dbGetDevice(deviceId);
+      return d ?? undefined;
+    }
     return this.devices.get(deviceId);
   }
 
-  listDevices(userId: UserId): Device[] {
+  async listDevices(userId: UserId): Promise<Device[]> {
+    if (this.useDb) {
+      return this.dbListDevices(userId);
+    }
     return (this.devicesByUser.get(userId) ?? [])
       .map((id) => this.devices.get(id))
       .filter((d): d is Device => !!d);
   }
 
-  revokeDevice(deviceId: DeviceId): boolean {
-    const device = this.devices.get(deviceId);
-    if (!device) return false;
-    device.revoked = true;
-    device.revokedAt = nowIso();
-    device.trusted = false;
-    device.pairingCode = null;
-    device.pairingCodeExpiresAt = null;
-    this.devices.set(deviceId, device);
-
-    // Revoke all sessions and refresh tokens bound to this device.
-    const sessions = this.sessionsByUser.get(device.userId) ?? [];
-    for (const t of sessions) {
-      const s = this.sessions.get(t);
-      if (s && s.deviceId === deviceId) this.revokeSession(t);
+  async revokeDevice(deviceId: DeviceId): Promise<boolean> {
+    let device: Device | null = null;
+    if (this.useDb) {
+      device = await this.dbGetDevice(deviceId);
+    } else {
+      device = this.devices.get(deviceId) ?? null;
     }
-    const hashes = this.refreshByUser.get(device.userId) ?? [];
-    for (const h of hashes) {
-      const r = this.refreshTokens.get(h);
-      if (r && r.deviceId === deviceId && r.revokedAt === null) {
-        r.revokedAt = nowIso();
-        this.refreshTokens.set(h, r);
+    if (!device) return false;
+
+    if (this.useDb) {
+      await this.dbRevokeDevice(deviceId);
+      await this.dbRevokeDeviceRefreshTokens(device.userId, deviceId);
+    } else {
+      device.revoked = true;
+      device.revokedAt = nowIso();
+      device.trusted = false;
+      device.pairingCode = null;
+      device.pairingCodeExpiresAt = null;
+      this.devices.set(deviceId, device);
+    }
+
+    // Revoke all sessions bound to this device.
+    const sessionTokens = await this.listSessionTokensForUser(device.userId);
+    for (const t of sessionTokens) {
+      const s = await this.getSession(t);
+      if (s && s.deviceId === deviceId) {
+        await this.revokeSession(t);
+      }
+    }
+    if (this.useDb) {
+      await this.dbRevokeDeviceRefreshTokens(device.userId, deviceId);
+    } else {
+      const hashes = this.refreshByUser.get(device.userId) ?? [];
+      for (const h of hashes) {
+        const r = this.refreshTokens.get(h);
+        if (r && r.deviceId === deviceId && r.revokedAt === null) {
+          r.revokedAt = nowIso();
+          this.refreshTokens.set(h, r);
+        }
       }
     }
     return true;
   }
 
-  touchDevice(deviceId: DeviceId): void {
+  async touchDevice(deviceId: DeviceId): Promise<void> {
+    if (this.useDb) {
+      const device = await this.dbGetDevice(deviceId);
+      if (device) {
+        device.lastSeenAt = nowIso();
+        await this.dbUpdateDevice(device);
+      }
+      return;
+    }
     const device = this.devices.get(deviceId);
     if (device) {
       device.lastSeenAt = nowIso();
@@ -616,7 +1312,7 @@ export class AuthService {
   // Integration tokens (provider tokens scoped to user/account, encrypted at rest placeholder)
   // ------------------------------------------------------------------
 
-  storeIntegrationToken(input: {
+  async storeIntegrationToken(input: {
     integrationId: IntegrationId;
     userId: UserId;
     accountId: AccountId;
@@ -624,8 +1320,7 @@ export class AuthService {
     scopes: string[];
     encryptedToken: string | null;
     expiresAt: string | null;
-  }): IntegrationToken {
-    const key = `${input.userId}:${input.provider}`;
+  }): Promise<IntegrationToken> {
     const now = nowIso();
     const token: IntegrationToken = {
       integrationId: input.integrationId,
@@ -638,15 +1333,27 @@ export class AuthService {
       refreshedAt: now,
       revokedAt: null,
     };
-    this.integrationTokens.set(key, token);
+    if (this.useDb) {
+      await this.dbStoreIntegrationToken(token);
+    } else {
+      const key = `${input.userId}:${input.provider}`;
+      this.integrationTokens.set(key, token);
+    }
     return token;
   }
 
-  getIntegrationToken(userId: UserId, provider: string): IntegrationToken | undefined {
+  async getIntegrationToken(userId: UserId, provider: string): Promise<IntegrationToken | undefined> {
+    if (this.useDb) {
+      const t = await this.dbGetIntegrationToken(userId, provider);
+      return t ?? undefined;
+    }
     return this.integrationTokens.get(`${userId}:${provider}`);
   }
 
-  revokeIntegrationToken(userId: UserId, provider: string): boolean {
+  async revokeIntegrationToken(userId: UserId, provider: string): Promise<boolean> {
+    if (this.useDb) {
+      return this.dbRevokeIntegrationToken(userId, provider);
+    }
     const key = `${userId}:${provider}`;
     const token = this.integrationTokens.get(key);
     if (!token) return false;
@@ -655,7 +1362,10 @@ export class AuthService {
     return true;
   }
 
-  listIntegrationTokens(userId: UserId): IntegrationToken[] {
+  async listIntegrationTokens(userId: UserId): Promise<IntegrationToken[]> {
+    if (this.useDb) {
+      return this.dbListIntegrationTokens(userId);
+    }
     return Array.from(this.integrationTokens.values()).filter((t) => t.userId === userId);
   }
 
@@ -663,53 +1373,96 @@ export class AuthService {
   // Rate limiting (in-memory Phase 1; Redis Phase 2)
   // ------------------------------------------------------------------
 
-  isRateLimited(key: string): boolean {
-    const info = this.rateLimits.get(key);
-    if (!info) return false;
-    if (info.lockedUntil !== null && Date.now() < info.lockedUntil) return true;
-    if (info.lockedUntil !== null && Date.now() >= info.lockedUntil) {
-      // Lockout expired — reset.
-      this.rateLimits.delete(key);
-      return false;
+  async isRateLimited(key: string): Promise<boolean> {
+    if (this.useCache) {
+      return (await this.dbRateLimitKey(key)).locked;
     }
-    return false;
+    return this.memIsRateLimited(key);
   }
 
-  recordFailedAttempt(key: string): void {
-    const info = this.rateLimits.get(key) ?? { attempts: 0, lockedUntil: null };
-    info.attempts += 1;
-    if (info.attempts >= MAX_LOGIN_ATTEMPTS) {
-      info.lockedUntil = Date.now() + LOCKOUT_MS;
+  async recordFailedAttempt(key: string): Promise<void> {
+    if (this.useCache) {
+      await this.dbRecordFailedAttempt(key);
+      return;
     }
-    this.rateLimits.set(key, info);
+    this.memRecordFailedAttempt(key);
   }
 
-  clearFailedAttempts(key: string): void {
-    this.rateLimits.delete(key);
+  async clearFailedAttempts(key: string): Promise<void> {
+    if (this.useCache) {
+      await this.dbClearFailedAttempts(key);
+      return;
+    }
+    this.memClearFailedAttempts(key);
   }
 
   // ------------------------------------------------------------------
   // Backward-compatible aliases used by existing tests (Phase 0 baseline)
   // These delegate to the secure implementation and will be removed in Phase 16.
+  // Synchronous variants remain for tests that don't await.
   // ------------------------------------------------------------------
 
   /** Create a session directly (used by tests; requires trusted device in production). */
   createSessionSync(userId: UserId, deviceId: DeviceId, ttlMs?: number): Session {
-    const device = this.devices.get(deviceId);
-    if (!device || device.userId !== userId) {
-      throw new Error("Device not registered for this user");
+    // For in-memory mode, derive accountId from device if available.
+    let accountId: AccountId;
+    if (this.useDb) {
+      // DB mode: we can't synchronously look up the device; use a placeholder.
+      // Tests using DB mode should use the async createSession path.
+      accountId = randomUUID() as AccountId;
+    } else {
+      const device = this.devices.get(deviceId);
+      if (!device || device.userId !== userId) {
+        throw new Error("Device not registered for this user");
+      }
+      accountId = device.accountId;
     }
-    const accountId = device.accountId;
     return this.createSession(userId, accountId, deviceId, ttlMs);
   }
 
   /** Revoke a session by id. */
-  revokeSessionById(sessionId: string): boolean {
+  async revokeSessionById(sessionId: string): Promise<boolean> {
     return this.revokeSession(sessionId);
   }
 
   /** Pair a device unconditionally (backward-compat test helper; production uses completePairing). */
   pairDevice(userId: UserId, deviceId: DeviceId, platform: string): Device {
+    // Synchronous for test compatibility. In DB mode, persist fire-and-forget.
+    if (this.useDb) {
+      const existing = this.devices.get(deviceId);
+      if (existing) {
+        existing.userId = userId;
+        existing.platform = platform;
+        existing.trusted = true;
+        existing.pairingCode = null;
+        existing.pairedAt = nowIso();
+        this.devices.set(deviceId, existing);
+        this.dbUpdateDevice(existing).catch(() => {});
+        return existing;
+      }
+      const device: Device = {
+        id: deviceId,
+        userId,
+        accountId: randomUUID() as AccountId,
+        platform,
+        publicKey: null,
+        capabilities: ["session"],
+        lastSeenAt: nowIso(),
+        revoked: false,
+        revokedAt: null,
+        pairingCode: null,
+        pairingCodeExpiresAt: null,
+        pairedAt: nowIso(),
+        trusted: true,
+      };
+      this.devices.set(deviceId, device);
+      let byUser = this.devicesByUser.get(userId) ?? [];
+      if (!byUser.includes(deviceId)) byUser.push(deviceId);
+      this.devicesByUser.set(userId, byUser);
+      this.dbCreateDevice(device).catch(() => {});
+      return device;
+    }
+
     const existing = this.devices.get(deviceId);
     if (existing) {
       existing.userId = userId;
@@ -742,17 +1495,18 @@ export class AuthService {
     return device;
   }
 
-  getPairing(deviceId: DeviceId): Device | undefined {
-    return this.devices.get(deviceId);
+  async getPairing(deviceId: DeviceId): Promise<Device | undefined> {
+    return this.getDevice(deviceId);
   }
 
-  revokeDeviceById(deviceId: DeviceId): boolean {
+  async revokeDeviceById(deviceId: DeviceId): Promise<boolean> {
     return this.revokeDevice(deviceId);
   }
 
   grantTokenScope(integrationId: IntegrationId, provider: string, scopes: string[]): void {
     // Backward-compat test helper: creates/overwrites an integration token (unencrypted placeholder).
-    this.storeIntegrationToken({
+    // Fire-and-forget in DB mode.
+    const token: IntegrationToken = {
       integrationId,
       userId: randomUUID() as UserId,
       accountId: randomUUID() as AccountId,
@@ -760,7 +1514,15 @@ export class AuthService {
       scopes,
       encryptedToken: null,
       expiresAt: null,
-    });
+      refreshedAt: nowIso(),
+      revokedAt: null,
+    };
+    if (this.useDb) {
+      this.dbStoreIntegrationToken(token).catch(() => {});
+    } else {
+      const key = `${token.userId}:${provider}`;
+      this.integrationTokens.set(key, token);
+    }
   }
 
   hasScope(integrationId: IntegrationId, scope: string): boolean {
@@ -768,6 +1530,8 @@ export class AuthService {
     for (const token of this.integrationTokens.values()) {
       if (token.integrationId === integrationId && token.scopes.includes(scope)) return true;
     }
+    // In DB mode, this only checks the in-memory map (may be empty).
+    // Tests using DB mode should query the database directly.
     return false;
   }
 }

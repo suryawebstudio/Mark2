@@ -20,7 +20,7 @@ import { defaultConnected } from "../../../packages/connected/src/index.ts";
 import { defaultObservability } from "../../../packages/observability/src/index.ts";
 
 // ---------------------------------------------------------------------------
-// Phase 1 security: cookie + CSRF configuration
+// Phase 1+2 security: cookie + CSRF configuration
 // ---------------------------------------------------------------------------
 
 const COOKIE_OPTIONS = {
@@ -45,7 +45,13 @@ function interpret(request: InterpretRequest) {
   let risk: string = "read";
   let tools: string[] = [];
   const ambiguity: string[] = [];
-  const planSteps: Array<{ action: string; tool?: string; risk: string; expectedResult?: string; verification?: string }> = [];
+  const planSteps: Array<{
+    action: string;
+    tool?: string;
+    risk: string;
+    expectedResult?: string;
+    verification?: string;
+  }> = [];
 
   if (text.includes("calendar") || text.includes("schedule")) {
     intent = "calendar_query";
@@ -131,7 +137,7 @@ function isStateChanging(req: express.Request): boolean {
 // Never trusts caller-supplied identity in JSON, query params, or headers.
 // ---------------------------------------------------------------------------
 
-function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+async function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
   // CSRF protection for state-changing requests (double-submit cookie pattern).
   if (isStateChanging(req)) {
     const cookieCsrf = parseCookies(req)[CSRF_TOKEN_COOKIE];
@@ -146,16 +152,16 @@ function requireAuth(req: express.Request, res: express.Response, next: express.
     return res.status(401).json({ error: "Missing access token" });
   }
 
-  const session = defaultAuth.validateSession(accessToken);
+  const session = await defaultAuth.validateSession(accessToken);
   if (!session) {
     clearCookie(res, ACCESS_TOKEN_COOKIE);
     return res.status(401).json({ error: "Invalid or expired session" });
   }
 
   // Device must not be revoked.
-  const device = defaultAuth.getDevice(session.deviceId);
+  const device = await defaultAuth.getDevice(session.deviceId);
   if (!device || device.revoked) {
-    defaultAuth.revokeSession(accessToken);
+    await defaultAuth.revokeSession(accessToken);
     clearCookie(res, ACCESS_TOKEN_COOKIE);
     return res.status(401).json({ error: "Device revoked" });
   }
@@ -196,8 +202,6 @@ export function createApp() {
         password,
         accountType: accountType ?? "personal",
       });
-      setCookie(res, ACCESS_TOKEN_COOKIE, result.accessToken, Math.floor(result.accessToken ? 900 : 0));
-      // Calculate max-age from expiresAt
       const maxAge = Math.floor((new Date(result.expiresAt).getTime() - Date.now()) / 1000);
       setCookie(res, ACCESS_TOKEN_COOKIE, result.accessToken, maxAge > 0 ? maxAge : 0);
       const csrf = crypto.randomUUID();
@@ -274,9 +278,9 @@ export function createApp() {
   // Auth: logout (revoke current session)
   // ---------------------------------------------------------------------------
 
-  app.post("/v1/auth/logout", requireAuth, (req, res) => {
+  app.post("/v1/auth/logout", requireAuth, async (req, res) => {
     const ctx = (req as any).authContext;
-    defaultAuth.revokeSession(ctx.session.id);
+    await defaultAuth.revokeSession(ctx.session.id);
     clearCookie(res, ACCESS_TOKEN_COOKIE);
     clearCookie(res, CSRF_TOKEN_COOKIE);
     return res.json({ loggedOut: true });
@@ -286,10 +290,10 @@ export function createApp() {
   // Auth: logout-all (revoke all sessions for the user)
   // ---------------------------------------------------------------------------
 
-  app.post("/v1/auth/logout-all", requireAuth, (req, res) => {
+  app.post("/v1/auth/logout-all", requireAuth, async (req, res) => {
     const ctx = (req as any).authContext;
-    const revoked = defaultAuth.revokeAllSessions(ctx.userId);
-    defaultAuth.revokeAllRefreshTokens(ctx.userId);
+    const revoked = await defaultAuth.revokeAllSessions(ctx.userId);
+    await defaultAuth.revokeAllRefreshTokens(ctx.userId);
     clearCookie(res, ACCESS_TOKEN_COOKIE);
     clearCookie(res, CSRF_TOKEN_COOKIE);
     return res.json({ loggedOut: true, sessionsRevoked: revoked });
@@ -332,13 +336,13 @@ export function createApp() {
   });
 
   // Complete out-of-band pairing with a pairing code.
-  app.post("/v1/auth/devices/pair", requireAuth, (req, res) => {
+  app.post("/v1/auth/devices/pair", requireAuth, async (req, res) => {
     const ctx = (req as any).authContext;
     const { deviceId, pairingCode } = req.body as { deviceId?: string; pairingCode?: string };
     if (!deviceId || !pairingCode) {
       return res.status(400).json({ error: "Missing deviceId or pairingCode" });
     }
-    const device = defaultAuth.completePairing(deviceId as any, pairingCode);
+    const device = await defaultAuth.completePairing(deviceId as any, pairingCode);
     if (!device) return res.status(400).json({ error: "Invalid or expired pairing code" });
     if (device.userId !== ctx.userId) {
       return res.status(403).json({ error: "Device does not belong to this user" });
@@ -347,22 +351,22 @@ export function createApp() {
   });
 
   // List devices for the authenticated user.
-  app.get("/v1/auth/devices", requireAuth, (req, res) => {
+  app.get("/v1/auth/devices", requireAuth, async (req, res) => {
     const ctx = (req as any).authContext;
-    const devices = defaultAuth.listDevices(ctx.userId);
+    const devices = await defaultAuth.listDevices(ctx.userId);
     return res.json({ devices });
   });
 
   // Revoke a device (and all its sessions/refresh tokens).
-  app.delete("/v1/auth/devices/:deviceId", requireAuth, (req, res) => {
+  app.delete("/v1/auth/devices/:deviceId", requireAuth, async (req, res) => {
     const ctx = (req as any).authContext;
     const deviceId = req.params.deviceId;
-    const device = defaultAuth.getDevice(deviceId as any);
+    const device = await defaultAuth.getDevice(deviceId as any);
     if (!device) return res.status(404).json({ error: "Device not found" });
     if (device.userId !== ctx.userId) {
       return res.status(403).json({ error: "Device does not belong to this user" });
     }
-    defaultAuth.revokeDevice(deviceId as any);
+    await defaultAuth.revokeDevice(deviceId as any);
     clearCookie(res, ACCESS_TOKEN_COOKIE);
     clearCookie(res, CSRF_TOKEN_COOKIE);
     return res.json({ revoked: true, deviceId });
@@ -550,7 +554,7 @@ export function createApp() {
     if (!client) return res.status(404).json({ error: "Integration not connected" });
     await client.disconnect();
     defaultIntegrations.remove(ctx.userId as any, provider);
-    defaultAuth.revokeIntegrationToken(ctx.userId as any, provider);
+    await defaultAuth.revokeIntegrationToken(ctx.userId as any, provider);
     res.json({ disconnected: true, provider });
   });
 
@@ -571,12 +575,12 @@ export function createApp() {
   });
 
   // Policy decision preview
-  app.post("/v1/policy/evaluate", requireAuth, (req, res) => {
+  app.post("/v1/policy/evaluate", requireAuth, async (req, res) => {
     const ctx = (req as any).authContext;
     const { toolId, input, risk, platform } = req.body as {
       toolId?: string; input?: unknown; risk?: string; platform?: string;
     };
-    const decision = defaultPolicy.evaluate({
+    const decision = await defaultPolicy.evaluate({
       actor: ctx.session.id,
       accountId: ctx.accountId,
       toolId: toolId ?? "unknown",
