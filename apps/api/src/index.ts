@@ -699,6 +699,7 @@ export function createApp() {
     }
     defaultAnalytics.registerMetric({
       id: id as any,
+      userId: ctx.userId as any,
       name,
       formula,
       unit,
@@ -721,6 +722,7 @@ export function createApp() {
       return res.status(400).json({ error: "Missing value fields" });
     }
     defaultAnalytics.recordValue({
+      id: crypto.randomUUID(),
       metricId: req.params.id as any,
       value,
       asOf,

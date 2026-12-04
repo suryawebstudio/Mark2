@@ -660,6 +660,7 @@ async function runAnalyticsSuite(): Promise<TestSuiteResult> {
       test("register and list metrics", () => {
         defaultAnalytics.registerMetric({
           id: "m_test" as any,
+          userId: UUID1 as any,
           name: "Test Metric",
           formula: "sum(x)",
           unit: "count",
@@ -673,6 +674,7 @@ async function runAnalyticsSuite(): Promise<TestSuiteResult> {
       }),
       test("record and query value", () => {
         defaultAnalytics.recordValue({
+          id: "mv_test" as any,
           metricId: "m_test" as any,
           value: 42,
           asOf: new Date().toISOString(),
@@ -708,6 +710,36 @@ async function runAnalyticsSuite(): Promise<TestSuiteResult> {
         assert(fc.points.length === 3, "forecast points");
         assert(fc.points.every((p) => p.isForecast === true), "all points forecast");
         assert(fc.assumption.includes("not an actual"), "assumption warns not actual");
+      }),
+      test("analytics accountId tenant isolation", () => {
+        defaultAnalytics.registerMetric({
+          id: "m_acct_a" as any,
+          userId: UUID1 as any,
+          accountId: "acct-a" as any,
+          name: "Metric A",
+          formula: "sum(x)",
+          unit: "count",
+          timezone: "UTC" as any,
+          fiscalPeriod: "calendar_month" as any,
+          source: "test",
+        });
+        defaultAnalytics.registerMetric({
+          id: "m_acct_b" as any,
+          userId: UUID1 as any,
+          accountId: "acct-b" as any,
+          name: "Metric B",
+          formula: "sum(x)",
+          unit: "count",
+          timezone: "UTC" as any,
+          fiscalPeriod: "calendar_month" as any,
+          source: "test",
+        });
+        const listA = defaultAnalytics.listMetrics(UUID1 as any, "acct-a" as any);
+        assert(listA.length === 1, "only metric A for acct-a");
+        assert(listA[0]!.name === "Metric A", "metric A name correct");
+        const listB = defaultAnalytics.listMetrics(UUID1 as any, "acct-b" as any);
+        assert(listB.length === 1, "only metric B for acct-b");
+        assert(listB[0]!.name === "Metric B", "metric B name correct");
       }),
     ],
   });
@@ -1102,7 +1134,7 @@ async function runConnectedSuite(): Promise<TestSuiteResult> {
           parameters: { level: 50 },
           risk: "safe",
         });
-        assert(cmd.result.status === "executed", "command executed");
+        assert((cmd.result as { status: string }).status === "executed", "command executed");
         assert(cmd.hardwareEnforced === false, "safe not hardware enforced");
       }),
       test("hazardous command is hardware enforced", async () => {
@@ -1165,6 +1197,26 @@ async function runConnectedSuite(): Promise<TestSuiteResult> {
         });
         const cmds = defaultConnected.listCommands(d.id);
         assert(cmds.length >= 1, "commands listed");
+      }),
+      test("connected accountId tenant isolation", () => {
+        defaultConnected.registerDevice({
+          userId: UUID1 as any,
+          accountId: "acct-x" as any,
+          type: "light",
+          platform: "web",
+        });
+        defaultConnected.registerDevice({
+          userId: UUID1 as any,
+          accountId: "acct-y" as any,
+          type: "lock",
+          platform: "web",
+        });
+        const listX = defaultConnected.listDevices(UUID1 as any, "acct-x" as any);
+        assert(listX.length === 1, "only device for acct-x");
+        assert(listX[0]!.type === "light", "device type correct");
+        const listY = defaultConnected.listDevices(UUID1 as any, "acct-y" as any);
+        assert(listY.length === 1, "only device for acct-y");
+        assert(listY[0]!.type === "lock", "device type correct");
       }),
     ],
   });

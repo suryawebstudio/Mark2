@@ -4,9 +4,7 @@ import type {
   PlanStep,
   Tool,
   Memory,
-  Integration,
-  Device,
-  ConfirmationRule,
+  ToolRisk,
 } from "../../schemas/src/index.ts";
 
 // ---------------------------------------------------------------------------
@@ -105,7 +103,7 @@ export function buildPlan(steps: Array<{
     step: i + 1,
     action: s.action,
     tool: s.tool,
-    risk: s.risk as any,
+    risk: s.risk as ToolRisk,
     expectedResult: s.expectedResult,
     verification: s.verification,
     status: "planned",

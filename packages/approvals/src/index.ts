@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { UserId } from "../../schemas/src/index.ts";
+import type { UserId, AccountId } from "../../schemas/src/index.ts";
 import type { Database } from "../../database/src/index.ts";
 import type { AuditLogger } from "../../audit/src/index.ts";
 
@@ -183,7 +183,7 @@ export class ApprovalManager {
     if (this.auditLogger) {
       void this.auditLogger.log({
         actor: request.actor,
-        accountId: request.accountId as any,
+        accountId: request.accountId as AccountId | undefined,
         resource: `approval:${request.actionId}`,
         action: "create",
         result: { ok: true, action: request.action, risk: request.risk },
@@ -211,7 +211,7 @@ export class ApprovalManager {
     if (this.auditLogger) {
       await this.auditLogger.log({
         actor: request.actor,
-        accountId: request.accountId as any,
+        accountId: request.accountId as AccountId | undefined,
         resource: `approval:${request.actionId}`,
         action: "create",
         result: { ok: true, action: request.action, risk: request.risk },
@@ -291,7 +291,7 @@ export class ApprovalManager {
       const entry = await this.getAsync(actionId);
       await this.auditLogger.log({
         actor: decidedBy,
-        accountId: entry?.request.accountId as any,
+        accountId: entry?.request.accountId as AccountId | undefined,
         resource: `approval:${actionId}`,
         action: "approve",
         result: { ok: true, decision: "approved", reason },
@@ -325,7 +325,7 @@ export class ApprovalManager {
       const entry = await this.getAsync(actionId);
       await this.auditLogger.log({
         actor: decidedBy,
-        accountId: entry?.request.accountId as any,
+        accountId: entry?.request.accountId as AccountId | undefined,
         resource: `approval:${actionId}`,
         action: "reject",
         result: { ok: true, decision: "rejected", reason },
@@ -359,7 +359,7 @@ export class ApprovalManager {
       const entry = await this.getAsync(actionId);
       await this.auditLogger.log({
         actor: decidedBy,
-        accountId: entry?.request.accountId as any,
+        accountId: entry?.request.accountId as AccountId | undefined,
         resource: `approval:${actionId}`,
         action: "escalate",
         result: { ok: true, decision: "escalated", reason },
