@@ -1,0 +1,14 @@
+{
+  "name": "@mark/connected",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Smart environments, vehicles, and robotics (Phase 6)",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  }
+}

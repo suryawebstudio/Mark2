@@ -1,0 +1,14 @@
+{
+  "name": "@mark/analytics",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Business analytics: metrics, reports, dashboards, forecasts (Phase 4)",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  }
+}
