@@ -1,0 +1,14 @@
+{
+  "name": "@mark/api",
+  "version": "0.1.0",
+  "private": true,
+  "description": "MARK backend API (Express) — conversation, tasks, policy, capabilities",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  }
+}
