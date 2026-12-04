@@ -1,0 +1,14 @@
+{
+  "name": "@mark/routines",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pre-authorized routines with kill switch and audit (Phase 5)",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  }
+}

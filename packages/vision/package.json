@@ -1,0 +1,14 @@
+{
+  "name": "@mark/vision",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Camera, vision, and security checks (Phase 6)",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  }
+}
