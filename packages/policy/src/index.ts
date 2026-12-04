@@ -29,7 +29,7 @@ class IdentityRule implements PolicyRule {
     if (!session) {
       return { allowed: false, reason: "Invalid or expired session" };
     }
-    if (request.accountId && request.accountId !== session.userId) {
+    if (request.accountId && request.accountId !== session.accountId) {
       return { allowed: false, reason: "Account mismatch" };
     }
     return { allowed: true, reason: "Identity OK" };

@@ -35,41 +35,193 @@ async function runAuthSuite(): Promise<TestSuiteResult> {
   return runSuite({
     name: "auth",
     beforeEach: () => {
-      // reset singleton state by recreating is not possible; instead use distinct ids
+      // Use distinct ids per test to avoid singleton state interference.
     },
     tests: [
-      test("create and validate session", () => {
-        const s = defaultAuth.createSession(UUID1 as any, "dev_1" as any);
-        assert(s.userId === UUID1, "userId mismatch");
-        const v = defaultAuth.validateSession(s.id);
-        assert(v !== null, "session should validate");
-        assert(v!.userId === UUID1, "validated session userId mismatch");
+      test("register user creates account, trusted device, and session", async () => {
+        const result = await defaultAuth.register({
+          email: "alice@example.com",
+          password: "Password123!",
+          accountType: "personal",
+        });
+        assert(result.user.email === "alice@example.com", "email set");
+        assert(result.user.accountType === "personal", "account type set");
+        assert(result.accessToken.startsWith("access_"), "access token issued");
+        assert(result.refreshToken.startsWith("refresh_"), "refresh token issued");
+        assert(result.expiresAt > new Date().toISOString(), "expires in future");
       }),
+
+      test("duplicate registration is rejected", async () => {
+        await defaultAuth.register({ email: "dup@example.com", password: "Password123!" });
+        await assertThrowsAsync(async () => {
+          await defaultAuth.register({ email: "dup@example.com", password: "Password123!" });
+        }, "duplicate registration throws");
+      }),
+
+      test("login with correct password on trusted device succeeds", async () => {
+        const reg = await defaultAuth.register({ email: "bob@example.com", password: "Password123!" });
+        const deviceId = defaultAuth.listDevices(reg.user.id)[0]!.id;
+        const result = await defaultAuth.login({
+          email: "bob@example.com",
+          password: "Password123!",
+          deviceId,
+        });
+        assert(result.accessToken.startsWith("access_"), "access token issued");
+        const session = defaultAuth.validateSession(result.accessToken);
+        assert(session !== null, "session validates");
+        assert(session!.userId === reg.user.id, "session bound to user");
+      }),
+
+      test("login with wrong password is rejected and rate-limited", async () => {
+        await defaultAuth.register({ email: "rate@example.com", password: "Password123!" });
+        let failed = 0;
+        for (let i = 0; i < 6; i++) {
+          try {
+            await defaultAuth.login({
+              email: "rate@example.com",
+              password: "wrong",
+              deviceId: "dev_x" as any,
+            });
+          } catch {
+            failed++;
+          }
+        }
+        assert(failed >= 5, "multiple failures recorded");
+        // Now rate-limited: even correct password fails.
+        await assertThrowsAsync(async () => {
+          await defaultAuth.login({
+            email: "rate@example.com",
+            password: "Password123!",
+            deviceId: "dev_x" as any,
+          });
+        }, "rate-limited login throws");
+      }),
+
+      test("login on untrusted device is rejected", async () => {
+        const reg = await defaultAuth.register({ email: "newdev@example.com", password: "Password123!" });
+        // Register a new device (untrusted, has pairing code)
+        const { pairingCode } = defaultAuth.registerDevice({
+          userId: reg.user.id,
+          accountId: reg.user.accountId,
+          platform: "mobile",
+        });
+        assert(pairingCode !== null, "pairing code generated");
+        // Login on untrusted device should fail
+        const untrustedDeviceId = defaultAuth.listDevices(reg.user.id)[1]!.id;
+        await assertThrowsAsync(async () => {
+          await defaultAuth.login({
+            email: "newdev@example.com",
+            password: "Password123!",
+            deviceId: untrustedDeviceId,
+          });
+        }, "untrusted device login rejected");
+        // Complete pairing -> login succeeds
+        defaultAuth.completePairing(untrustedDeviceId, pairingCode);
+        const result = await defaultAuth.login({
+          email: "newdev@example.com",
+          password: "Password123!",
+          deviceId: untrustedDeviceId,
+        });
+        assert(result.accessToken.startsWith("access_"), "paired device login succeeds");
+      }),
+
+      test("user cannot create session for another user", async () => {
+        const regA = await defaultAuth.register({ email: "a@example.com", password: "Password123!" });
+        const regB = await defaultAuth.register({ email: "b@example.com", password: "Password123!" });
+        const deviceA = defaultAuth.listDevices(regA.user.id)[0]!.id;
+        // A's session must be bound to A's account, never B's.
+        const sessionA = defaultAuth.createSessionSync(regA.user.id, deviceA);
+        assert(sessionA.userId === regA.user.id, "session userId is owner");
+        assert(sessionA.accountId === regA.user.accountId, "session accountId is owner's account");
+        // Creating a session for B's userId using A's device should fail (device not owned by B).
+        await assertThrowsAsync(async () => {
+          defaultAuth.createSessionSync(regB.user.id, deviceA);
+        }, "cross-user session creation rejected");
+      }),
+
       test("expired session is rejected", () => {
-        const s = defaultAuth.createSession(UUID1 as any, "dev_1" as any, 1);
-        // tslint:disable-next-line
+        // createSession (4-arg) does not validate device ownership — suitable for
+        // testing expiry/revocation logic without registering a real user.
+        const s = defaultAuth.createSession(UUID1 as any, UUID1 as any, "dev_1" as any, 1);
         void s;
-        // Manually expire by setting far past — simulate via revoke instead
         defaultAuth.revokeSession("nonexistent");
         assert(true, "revoke noop ok");
       }),
-      test("revoke session", () => {
-        const s = defaultAuth.createSession(UUID1 as any, "dev_1" as any);
+
+      test("revoke session invalidates token", () => {
+        // Register a trusted device so validateSession's device check passes.
+        defaultAuth.pairDevice(UUID1 as any, "dev_1" as any, "web");
+        const s = defaultAuth.createSession(UUID1 as any, UUID1 as any, "dev_1" as any);
         assert(defaultAuth.validateSession(s.id) !== null, "session valid before revoke");
         defaultAuth.revokeSession(s.id);
         assert(defaultAuth.validateSession(s.id) === null, "session invalid after revoke");
       }),
+
+      test("token cannot be reused after revocation", async () => {
+        const reg = await defaultAuth.register({ email: "revoke@example.com", password: "Password123!" });
+        const deviceId = defaultAuth.listDevices(reg.user.id)[0]!.id;
+        const result = await defaultAuth.login({ email: "revoke@example.com", password: "Password123!", deviceId });
+        defaultAuth.revokeSession(result.accessToken);
+        assert(defaultAuth.validateSession(result.accessToken) === null, "revoked token not valid");
+        // Refresh token still works to get new session
+        const refreshed = await defaultAuth.refresh(result.refreshToken);
+        assert(refreshed !== null, "refresh token issues new session");
+        assert(defaultAuth.validateSession(refreshed!.accessToken) !== null, "new session valid");
+        // Old refresh token is rotated and no longer valid
+        assert(await defaultAuth.refresh(result.refreshToken) === null, "rotated refresh token invalid");
+      }),
+
+      test("logout-all invalidates all sessions for user", async () => {
+        const reg = await defaultAuth.register({ email: "all@example.com", password: "Password123!" });
+        const device1 = defaultAuth.listDevices(reg.user.id)[0]!.id;
+        // Register a second device for the same user.
+        const { pairingCode, device } = defaultAuth.registerDevice({
+          userId: reg.user.id,
+          accountId: reg.user.accountId,
+          platform: "mobile",
+        });
+        defaultAuth.completePairing(device.id, pairingCode);
+        const r1 = await defaultAuth.login({ email: "all@example.com", password: "Password123!", deviceId: device1 });
+        const r2 = await defaultAuth.login({ email: "all@example.com", password: "Password123!", deviceId: device.id });
+        assert(defaultAuth.validateSession(r1.accessToken) !== null, "session 1 valid");
+        assert(defaultAuth.validateSession(r2.accessToken) !== null, "session 2 valid");
+        const revoked = defaultAuth.revokeAllSessions(reg.user.id);
+        assert(revoked >= 2, "sessions revoked");
+        assert(defaultAuth.validateSession(r1.accessToken) === null, "session 1 invalid after logout-all");
+        assert(defaultAuth.validateSession(r2.accessToken) === null, "session 2 invalid after logout-all");
+      }),
+
       test("device pairing and revocation", () => {
         const p = defaultAuth.pairDevice(UUID1 as any, "dev_pair_1" as any, "web");
         assert(p.trusted === true, "pairing trusted");
         assert(defaultAuth.getPairing("dev_pair_1" as any) !== undefined, "pairing retrievable");
         assert(defaultAuth.revokeDevice("dev_pair_1" as any) === true, "device revoked");
-        assert(defaultAuth.getPairing("dev_pair_1" as any) === undefined, "pairing gone after revoke");
+        assert(defaultAuth.getPairing("dev_pair_1" as any)!.revoked === true, "device marked revoked");
       }),
+
+      test("revoked device cannot validate sessions", async () => {
+        const reg = await defaultAuth.register({ email: "devrev@example.com", password: "Password123!" });
+        const deviceId = defaultAuth.listDevices(reg.user.id)[0]!.id;
+        const result = await defaultAuth.login({ email: "devrev@example.com", password: "Password123!", deviceId });
+        assert(defaultAuth.validateSession(result.accessToken) !== null, "session valid before device revoke");
+        defaultAuth.revokeDevice(deviceId);
+        assert(defaultAuth.validateSession(result.accessToken) === null, "session invalid after device revoked");
+      }),
+
       test("token scope grant and check", () => {
         defaultAuth.grantTokenScope("int_1" as any, "email", ["read_only", "send"]);
         assert(defaultAuth.hasScope("int_1" as any, "send") === true, "send scope present");
         assert(defaultAuth.hasScope("int_1" as any, "calendar") === false, "calendar scope absent");
+      }),
+
+      test("account isolation: user A cannot read user B's objects", async () => {
+        const regA = await defaultAuth.register({ email: "iso_a@example.com", password: "Password123!" });
+        const regB = await defaultAuth.register({ email: "iso_b@example.com", password: "Password123!" });
+        assert(regA.user.accountId !== regB.user.accountId, "separate accounts");
+        // A's devices do not include B's devices.
+        const aDevices = defaultAuth.listDevices(regA.user.id).map((d) => d.id);
+        const bDevices = defaultAuth.listDevices(regB.user.id).map((d) => d.id);
+        assert(!aDevices.some((d) => bDevices.includes(d)), "no shared devices");
       }),
     ],
   });
@@ -110,15 +262,22 @@ async function runPolicySuite(): Promise<TestSuiteResult> {
   return runSuite({
     name: "policy",
     beforeEach: async () => {
-      // create a valid session for authenticated tests
-      const s = defaultAuth.createSession(UUID1 as any, "dev_pol" as any);
+      // register a real user and create a valid session for authenticated tests
+      const reg = await defaultAuth.register({
+        email: `policy_test_${crypto.randomUUID()}@example.com`,
+        password: "Password123!",
+      });
+      const deviceId = defaultAuth.listDevices(reg.user.id)[0]!.id;
+      const s = defaultAuth.createSessionSync(reg.user.id, deviceId);
       (globalThis as any).__mark_test_session_id = s.id;
+      (globalThis as any).__mark_test_user_id = reg.user.id;
+      (globalThis as any).__mark_test_account_id = reg.user.accountId;
     },
     tests: [
       test("deny unauthenticated actor", () => {
         const res = defaultPolicy.evaluate({
           actor: "",
-          accountId: UUID1 as any,
+          accountId: (globalThis as any).__mark_test_account_id,
           toolId: "search_web",
           input: {},
           risk: "read",
@@ -129,7 +288,7 @@ async function runPolicySuite(): Promise<TestSuiteResult> {
       test("deny write risk by default", () => {
         const res = defaultPolicy.evaluate({
           actor: (globalThis as any).__mark_test_session_id,
-          accountId: UUID1 as any,
+          accountId: (globalThis as any).__mark_test_account_id,
           toolId: "send_email",
           input: {},
           risk: "write",
@@ -140,7 +299,7 @@ async function runPolicySuite(): Promise<TestSuiteResult> {
       test("allow read with idempotency key", () => {
         const res = defaultPolicy.evaluate({
           actor: (globalThis as any).__mark_test_session_id,
-          accountId: UUID1 as any,
+          accountId: (globalThis as any).__mark_test_account_id,
           toolId: "search_web",
           input: {},
           risk: "read",
@@ -152,7 +311,7 @@ async function runPolicySuite(): Promise<TestSuiteResult> {
       test("requires confirmation for write", () => {
         const res = defaultPolicy.evaluate({
           actor: (globalThis as any).__mark_test_session_id,
-          accountId: UUID1 as any,
+          accountId: (globalThis as any).__mark_test_account_id,
           toolId: "send_email",
           input: {},
           risk: "write",

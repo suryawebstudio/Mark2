@@ -25,6 +25,9 @@ export type MemoryId = z.infer<typeof MemoryIdSchema>;
 export const IntegrationIdSchema = IdSchema.brand("IntegrationId");
 export type IntegrationId = z.infer<typeof IntegrationIdSchema>;
 
+export const AccountIdSchema = IdSchema.brand("AccountId");
+export type AccountId = z.infer<typeof AccountIdSchema>;
+
 export const ToolIdSchema = IdSchema.brand("ToolId");
 export type ToolId = z.infer<typeof ToolIdSchema>;
 
@@ -213,7 +216,7 @@ export type Capability = z.infer<typeof CapabilitySchema>;
 export const AuditEventSchema = z.object({
   id: IdSchema,
   actor: z.string(),
-  accountId: UserIdSchema.optional(),
+  accountId: AccountIdSchema.optional(),
   resource: z.string(),
   action: z.string(),
   when: z.string().datetime(),
@@ -237,7 +240,7 @@ export type InterpretRequest = z.infer<typeof InterpretRequestSchema>;
 
 export const PolicyRequestSchema = z.object({
   actor: z.string(),
-  accountId: UserIdSchema.optional(),
+  accountId: AccountIdSchema.optional(),
   toolId: z.string(),
   input: z.any(),
   risk: ToolRiskSchema,
