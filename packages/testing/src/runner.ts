@@ -19,6 +19,10 @@ import { defaultHandoff } from "../../approvals/src/index.ts";
 import { defaultVision } from "../../vision/src/index.ts";
 import { defaultConnected } from "../../connected/src/index.ts";
 import { defaultObservability } from "../../observability/src/index.ts";
+import { z } from "zod";
+import {
+  parseUserId, parseDeviceId, parseAccountId, parseTaskId, parseToolId,
+} from "../../schemas/src/index.ts";
 import {
   runSuite, test,
 } from "./harness.ts";
@@ -1144,6 +1148,179 @@ async function runPhase2Suite(): Promise<TestSuiteResult> {
   });
 }
 
+async function runPhase3Suite(): Promise<TestSuiteResult> {
+  return runSuite({
+    name: "phase3 (schemas & tool contracts)",
+    tests: [
+      test("parseUserId validates and returns branded UUID", () => {
+        const id = parseUserId("11111111-1111-1111-1111-111111111111");
+        assert(id === "11111111-1111-1111-1111-111111111111", "parsed UUID matches");
+        assert(typeof id === "string", "result is a string");
+      }),
+
+      test("parseUserId rejects invalid UUID", () => {
+        assertThrows(() => parseUserId("not-a-uuid"), "invalid UUID throws");
+        assertThrows(() => parseUserId(""), "empty string throws");
+        assertThrows(() => parseUserId(null), "null throws");
+      }),
+
+      test("parseDeviceId, parseAccountId, parseTaskId validate branded IDs", () => {
+        assert(parseDeviceId("22222222-2222-2222-2222-222222222222") === "22222222-2222-2222-2222-222222222222");
+        assert(parseAccountId("33333333-3333-3333-3333-333333333333") === "33333333-3333-3333-3333-333333333333");
+        assert(parseTaskId("44444444-4444-4444-4444-444444444444") === "44444444-4444-4444-4444-444444444444");
+        assert(parseToolId("55555555-5555-5555-5555-555555555555") === "55555555-5555-5555-5555-555555555555");
+      }),
+
+      test("tool registration accepts valid definition", () => {
+        const def = {
+          id: "99999999-9999-9999-9999-999999999999",
+          name: "test_tool",
+          description: "A test tool",
+          inputSchema: z.object({ value: z.string() }),
+          outputSchema: z.object({ result: z.string() }),
+          auth: "none",
+          risk: "read" as const,
+          platforms: ["web"] as "web"[],
+          confirmationRule: "never" as const,
+          timeoutMs: 5000,
+          retries: 1,
+          idempotent: true,
+          readOnly: true,
+          async execute(input: unknown) {
+            const { value } = def.inputSchema.parse(input);
+            return { result: `echo:${value}` };
+          },
+        };
+        defaultRegistry.register(def);
+        const contract = defaultRegistry.toContract(def);
+        assert(contract.id === def.id, "contract id matches");
+        assert(contract.name === "test_tool", "contract name matches");
+      }),
+
+      test("tool registration rejects empty id", () => {
+        assertThrows(() => {
+          defaultRegistry.register({
+            id: "",
+            name: "bad_tool",
+            description: "Bad tool",
+            inputSchema: z.object({}),
+            auth: "none",
+            risk: "read" as const,
+            platforms: ["web"] as "web"[],
+            confirmationRule: "never" as const,
+            timeoutMs: 5000,
+            retries: 1,
+            idempotent: false,
+            readOnly: true,
+            async execute() { return {}; },
+          });
+        }, "empty tool id rejected");
+      }),
+
+      test("tool registration rejects missing inputSchema", () => {
+        assertThrows(() => {
+          defaultRegistry.register({
+            id: "88888888-8888-8888-8888-888888888888",
+            name: "no_schema",
+            description: "No schema tool",
+            inputSchema: undefined as any,
+            auth: "none",
+            risk: "read" as const,
+            platforms: ["web"] as "web"[],
+            confirmationRule: "never" as const,
+            timeoutMs: 5000,
+            retries: 1,
+            idempotent: false,
+            readOnly: true,
+            async execute() { return {}; },
+          });
+        }, "missing inputSchema rejected");
+      }),
+
+      test("tool registration rejects duplicate id", () => {
+        assertThrows(() => {
+          defaultRegistry.register({
+            id: "99999999-9999-9999-9999-999999999999",
+            name: "dup_tool",
+            description: "Duplicate",
+            inputSchema: z.object({}),
+            auth: "none",
+            risk: "read" as const,
+            platforms: ["web"] as "web"[],
+            confirmationRule: "never" as const,
+            timeoutMs: 5000,
+            retries: 1,
+            idempotent: false,
+            readOnly: true,
+            async execute() { return {}; },
+          });
+        }, "duplicate tool id rejected");
+      }),
+
+      test("tool execution validates input against inputSchema", async () => {
+        const toolId = "77777777-7777-7777-7777-777777777777";
+        defaultRegistry.register({
+          id: toolId,
+          name: "strict_input",
+          description: "Strict input validation",
+          inputSchema: z.object({ requiredField: z.string().min(1) }),
+          auth: "none",
+          risk: "read" as const,
+          platforms: ["web"] as "web"[],
+          confirmationRule: "never" as const,
+          timeoutMs: 5000,
+          retries: 1,
+          idempotent: true,
+          readOnly: true,
+          async execute(input: unknown) {
+            const { requiredField } = input as { requiredField: string };
+            return { received: requiredField };
+          },
+        });
+
+        const result = await defaultRegistry.execute(toolId, { requiredField: "hello" });
+        assert((result as { received: string }).received === "hello", "input passed through");
+
+        await assertThrowsAsync(async () => {
+          await defaultRegistry.execute(toolId, { missing: "field" });
+        }, "missing required field rejected");
+      }),
+
+      test("tool execution validates output against outputSchema", async () => {
+        const toolId = "66666666-6666-6666-6666-666666666666";
+        defaultRegistry.register({
+          id: toolId,
+          name: "strict_output",
+          description: "Strict output validation",
+          inputSchema: z.object({}),
+          outputSchema: z.object({ status: z.string(), value: z.number() }),
+          auth: "none",
+          risk: "read" as const,
+          platforms: ["web"] as "web"[],
+          confirmationRule: "never" as const,
+          timeoutMs: 5000,
+          retries: 1,
+          idempotent: true,
+          readOnly: true,
+          async execute() {
+            return { status: "ok", value: 42 };
+          },
+        });
+
+        const result = await defaultRegistry.execute(toolId, {});
+        assert((result as { status: string; value: number }).status === "ok", "output validated");
+        assert((result as { value: number }).value === 42, "output value correct");
+      }),
+
+      test("tool execution rejects unknown tool", async () => {
+        await assertThrowsAsync(async () => {
+          await defaultRegistry.execute("00000000-0000-0000-0000-000000000000", {});
+        }, "unknown tool rejected");
+      }),
+    ],
+  });
+}
+
 async function main(): Promise<void> {
   const suites = await Promise.all([
     runAuthSuite(),
@@ -1161,6 +1338,7 @@ async function main(): Promise<void> {
     runConnectedSuite(),
     runObservabilitySuite(),
     runPhase2Suite(),
+    runPhase3Suite(),
   ]);
   for (const s of suites) defaultReporter.addSuite(s);
   const report = defaultReporter.report();

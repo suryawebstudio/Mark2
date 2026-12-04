@@ -64,7 +64,7 @@ export abstract class IntegrationClient {
   protected connectedAt: string | undefined;
 
   constructor(opts: IntegrationClientOptions) {
-    this.id = opts.integrationId as any;
+    this.id = opts.integrationId;
     this.userId = opts.userId;
     this.provider = opts.provider;
     this.scopes = opts.scopes;
