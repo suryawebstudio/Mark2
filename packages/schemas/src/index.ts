@@ -121,6 +121,7 @@ export type Message = z.infer<typeof MessageSchema>;
 export const ConversationSchema = z.object({
   id: ConversationIdSchema,
   userId: UserIdSchema,
+  accountId: AccountIdSchema.optional(), // tenant boundary for isolation
   deviceId: DeviceIdSchema,
   title: z.string().optional(),
   createdAt: z.string().datetime(),
@@ -142,6 +143,7 @@ export type PlanStep = z.infer<typeof PlanStepSchema>;
 export const TaskSchema = z.object({
   id: TaskIdSchema,
   userId: UserIdSchema,
+  accountId: AccountIdSchema.optional(), // tenant boundary for isolation
   deviceId: DeviceIdSchema,
   conversationId: ConversationIdSchema.optional(),
   goal: z.string(),
