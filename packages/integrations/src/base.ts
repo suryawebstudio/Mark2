@@ -1,10 +1,11 @@
-import type { UserId, IntegrationId, ConfirmationRule } from "../../schemas/src/index.ts";
+import type { UserId, IntegrationId, AccountId, ConfirmationRule } from "../../schemas/src/index.ts";
 
 // ---------------------------------------------------------------------------
 // Integration base contract (spec sections 3.6, 9, 10)
 // ---------------------------------------------------------------------------
 
 export interface IntegrationClientOptions {  userId: UserId;
+  accountId?: AccountId;
   integrationId: IntegrationId;
   provider: string;
   scopes: string[];
@@ -14,6 +15,7 @@ export interface IntegrationClientOptions {  userId: UserId;
 export interface IntegrationConnection {
   integrationId: IntegrationId;
   userId: UserId;
+  accountId?: AccountId;
   provider: string;
   scopes: string[];
   connectedAt: string;
@@ -57,6 +59,7 @@ export type { ConfirmationRule };
 export abstract class IntegrationClient {
   readonly id: IntegrationId;
   readonly userId: UserId;
+  readonly accountId: AccountId | undefined;
   readonly provider: string;
   readonly scopes: string[];
   readonly baseUrl: string;
@@ -66,6 +69,7 @@ export abstract class IntegrationClient {
   constructor(opts: IntegrationClientOptions) {
     this.id = opts.integrationId;
     this.userId = opts.userId;
+    this.accountId = opts.accountId;
     this.provider = opts.provider;
     this.scopes = opts.scopes;
     this.baseUrl = opts.baseUrl ?? `https://api.${opts.provider}.com`;
@@ -88,6 +92,7 @@ export abstract class IntegrationClient {
     return {
       integrationId: this.id,
       userId: this.userId,
+      accountId: this.accountId,
       provider: this.provider,
       scopes: this.scopes,
       connectedAt: this.connectedAt ?? new Date().toISOString(),
@@ -100,6 +105,7 @@ export abstract class IntegrationClient {
     return {
       id: this.id,
       userId: this.userId,
+      accountId: this.accountId,
       provider: this.provider,
       scopes: this.scopes,
       connectedAt: this.connectedAt,

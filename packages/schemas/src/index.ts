@@ -191,6 +191,7 @@ export type Memory = z.infer<typeof MemorySchema>;
 export const IntegrationSchema = z.object({
   id: IntegrationIdSchema,
   userId: UserIdSchema,
+  accountId: AccountIdSchema.optional(), // tenant boundary for isolation
   provider: z.string(),
   scopes: z.array(z.string()).default(["read_only"]),
   tokenScope: z.string().optional(),

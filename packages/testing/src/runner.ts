@@ -459,6 +459,28 @@ async function runIntegrationsSuite(): Promise<TestSuiteResult> {
         defaultIntegrations.create({ userId: UUID1 as any, integrationId: "int_rm" as any, provider: "browser", scopes: [] });
         assert(defaultIntegrations.remove(UUID1 as any, "browser") === true, "browser removed");
       }),
+      test("integrations accountId tenant isolation", () => {
+        defaultIntegrations.create({
+          userId: UUID1 as any,
+          accountId: "acct-int-1" as any,
+          integrationId: "int_iso_1" as any,
+          provider: "email",
+          scopes: ["read_only"],
+        });
+        defaultIntegrations.create({
+          userId: UUID1 as any,
+          accountId: "acct-int-2" as any,
+          integrationId: "int_iso_2" as any,
+          provider: "calendar",
+          scopes: ["read_only"],
+        });
+        const list1 = defaultIntegrations.list(UUID1 as any, "acct-int-1" as any);
+        assert(list1.length === 1, "only email integration for acct-int-1");
+        assert(list1[0]!.provider === "email", "email provider correct");
+        const list2 = defaultIntegrations.list(UUID1 as any, "acct-int-2" as any);
+        assert(list2.length === 1, "only calendar integration for acct-int-2");
+        assert(list2[0]!.provider === "calendar", "calendar provider correct");
+      }),
     ],
   });
 }

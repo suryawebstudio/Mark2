@@ -504,7 +504,7 @@ export function createApp() {
   // List connected integrations for the user
   app.get("/v1/integrations", requireAuth, (req, res) => {
     const ctx = (req as any).authContext;
-    const clients = defaultIntegrations.list(ctx.userId as any);
+    const clients = defaultIntegrations.list(ctx.userId as any, ctx.accountId as any);
     res.json({ integrations: clients.map((c) => c.connection()) });
   });
 
@@ -515,6 +515,7 @@ export function createApp() {
     if (!provider) return res.status(400).json({ error: "Missing provider" });
     const client = defaultIntegrations.create({
       userId: ctx.userId as any,
+      accountId: ctx.accountId as any,
       integrationId: `int_${crypto.randomUUID()}` as any,
       provider,
       scopes: ["read_only"],
@@ -540,6 +541,7 @@ export function createApp() {
     }
     const client = defaultIntegrations.create({
       userId: ctx.userId as any,
+      accountId: ctx.accountId as any,
       integrationId: `int_${crypto.randomUUID()}` as any,
       provider,
       scopes: ["read_only"],
