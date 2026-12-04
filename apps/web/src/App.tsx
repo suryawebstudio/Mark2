@@ -74,8 +74,10 @@ export default function App() {
   const [currentTask, setCurrentTask] = useState<Task | null>(null);
   const [confirmationCard, setConfirmationCard] = useState<ConfirmationCard | null>(null);
   const [capabilities, setCapabilities] = useState<Capability[]>([]);
+  const [integrations, setIntegrations] = useState<Array<{ integrationId: string; provider: string; scopes: string[]; status: string; connectedAt: string }>>([]);
+  const [oauthState, setOAuthState] = useState<{ authUrl: string; state: string; provider: string } | null>(null);
   const [input, setInput] = useState("");
-  const [openPanel, setOpenPanel] = useState<"tasks" | "capabilities" | null>(null);
+  const [openPanel, setOpenPanel] = useState<"tasks" | "capabilities" | "integrations" | null>(null);
   const [lastResult, setLastResult] = useState<any>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const convIdRef = useRef<string | null>(null);
@@ -90,6 +92,7 @@ export default function App() {
       const data = await res.json();
       setSession({ sessionId: data.sessionId, userId: data.userId, deviceId: data.deviceId });
       fetchCapabilities(data.deviceId);
+      fetchIntegrations();
     } catch (err) {
       console.error("session init failed", err);
     }
@@ -102,6 +105,62 @@ export default function App() {
       setCapabilities(data.capabilities ?? []);
     } catch (err) {
       console.error("capabilities failed", err);
+    }
+  }
+
+  async function fetchIntegrations() {
+    if (!session) return;
+    try {
+      const res = await fetch(`${API}/v1/integrations`, { headers: headers() });
+      const data = await res.json();
+      setIntegrations(data.integrations ?? []);
+    } catch (err) {
+      console.error("integrations failed", err);
+    }
+  }
+
+  async function connectIntegration(provider: string) {
+    if (!session) return;
+    try {
+      const res = await fetch(`${API}/v1/integrations/connect`, {
+        method: "POST",
+        headers: headers(),
+        body: JSON.stringify({ provider, redirectUri: `${window.location.origin}/auth/callback` }),
+      });
+      const data = await res.json();
+      setOAuthState(data);
+      // Open the provider auth URL in a new tab
+      window.open(data.authUrl, "_blank");
+    } catch (err: any) {
+      addSystemMessage(`Connect failed: ${err.message}`);
+    }
+  }
+
+  async function completeOAuth(state: string, code: string, verifier: string) {
+    if (!session) return;
+    try {
+      const res = await fetch(`${API}/v1/integrations/complete`, {
+        method: "POST",
+        headers: headers(),
+        body: JSON.stringify({ provider: oauthState?.provider ?? "email", state, code, codeVerifier: verifier }),
+      });
+      const data = await res.json();
+      setOAuthState(null);
+      await fetchIntegrations();
+      addSystemMessage(`Connected to ${data.integration?.provider ?? "integration"}`);
+    } catch (err: any) {
+      addSystemMessage(`OAuth complete failed: ${err.message}`);
+    }
+  }
+
+  async function disconnectIntegration(provider: string) {
+    if (!session) return;
+    try {
+      await fetch(`${API}/v1/integrations/${provider}/disconnect`, { method: "POST", headers: headers() });
+      await fetchIntegrations();
+      addSystemMessage(`Disconnected ${provider}`);
+    } catch (err: any) {
+      addSystemMessage(`Disconnect failed: ${err.message}`);
     }
   }
 
@@ -258,6 +317,7 @@ export default function App() {
         <div style={{ padding: "12px 16px" }}>
           <button onClick={() => setOpenPanel("tasks")} style={{ width: "100%", textAlign: "left", padding: 8 }}><b>Tasks</b></button>
           <button onClick={() => setOpenPanel("capabilities")} style={{ width: "100%", textAlign: "left", padding: 8, marginTop: 6 }}><b>Capabilities</b></button>
+          <button onClick={() => setOpenPanel("integrations")} style={{ width: "100%", textAlign: "left", padding: 8, marginTop: 6 }}><b>Integrations</b></button>
           <button onClick={refreshTasks} style={{ width: "100%", textAlign: "left", padding: 8, marginTop: 6, opacity: 0.6 }}>Refresh</button>
         </div>
         <div style={{ padding: 16, fontSize: 11, color: "#667085" }}>
@@ -414,6 +474,51 @@ export default function App() {
               <div style={{ color: "#667085", fontSize: 12 }}>search_web · get_calendar · extract_document</div>
               <div className="section title">Draft tools (confirm before send)</div>
               <div style={{ color: "#667085", fontSize: 12 }}>draft_email</div>
+            </div>
+          </div>
+        )}
+        {openPanel === "integrations" && (
+          <div className="panel right">
+            <div className="panel head">
+              <span>Integrations</span>
+              <span className="panel close" onClick={() => setOpenPanel(null)}>&times;</span>
+            </div>
+            <div className="panel body">
+              <div className="section title">Connected accounts</div>
+              {integrations.length ? (
+                integrations.map((c) => (
+                  <div key={c.provider} className="item">
+                    <div className="name">{c.provider}</div>
+                    <div className="meta">{c.status} &middot; {c.scopes.join(", ")} &middot; connected {new Date(c.connectedAt).toLocaleTimeString()}</div>
+                    <button className="btn danger" onClick={() => disconnectIntegration(c.provider)} style={{ marginTop: 6, padding: "6px 10px", fontSize: 12 }}>Disconnect</button>
+                  </div>
+                ))
+              ) : (
+                <div style={{ color: "#667085", fontSize: 13 }}>No connected integrations.</div>
+              )}
+              <div className="section title" style={{ marginTop: 16 }}>Connect provider</div>
+              <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
+                <button className="btn secondary" onClick={() => connectIntegration("email")} style={{ flex: 1 }}>Email</button>
+                <button className="btn secondary" onClick={() => connectIntegration("calendar")} style={{ flex: 1 }}>Calendar</button>
+                <button className="btn secondary" onClick={() => connectIntegration("contacts")} style={{ flex: 1 }}>Contacts</button>
+                <button className="btn secondary" onClick={() => connectIntegration("files")} style={{ flex: 1 }}>Files</button>
+                <button className="btn secondary" onClick={() => connectIntegration("browser")} style={{ flex: 1 }}>Browser</button>
+              </div>
+              {oauthState && (
+                <div className="confirm-card">
+                  <div className="title">Complete OAuth for {oauthState.provider}</div>
+                  <div className="row"><span className="k">Auth URL</span><span style={{ fontSize: 11, wordBreak: "break-all" }}>{oauthState.authUrl}</span></div>
+                  <div style={{ marginTop: 8 }}>
+                    <label style={{ display: "block", fontSize: 11, color: "#9aa0a8", marginBottom: 4 }}>State</label>
+                    <input style={{ width: "100%", padding: 6, background: "#1a1d26", border: "1px solid #272a33", color: "#e8eaed", borderRadius: 6 }} value={oauthState.state} readOnly />
+                  </div>
+                  <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+                    <input id="oauth_code" placeholder="code" style={{ flex: 1, padding: 6, background: "#1a1d26", border: "1px solid #272a33", color: "#e8eaed", borderRadius: 6 }} />
+                    <input id="oauth_verifier" placeholder="verifier" style={{ flex: 1, padding: 6, background: "#1a1d26", border: "1px solid #272a33", color: "#e8eaed", borderRadius: 6 }} />
+                    <button className="btn primary" onClick={() => completeOAuth(oauthState.state, (document.getElementById("oauth_code") as HTMLInputElement).value, (document.getElementById("oauth_verifier") as HTMLInputElement).value)}>Complete</button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}

@@ -9,6 +9,7 @@ import {
 import { defaultOrchestrator } from "../../../packages/orchestrator/src/index.ts";
 import { defaultAuth } from "../../../packages/auth/src/index.ts";
 import { defaultRegistry } from "../../../packages/tools/src/index.ts";
+import { defaultIntegrations } from "../../../packages/integrations/src/index.ts";
 import { defaultPolicy } from "../../../packages/policy/src/index.ts";
 
 // ---------------------------------------------------------------------------
@@ -201,6 +202,87 @@ export function createApp() {
   app.get("/v1/tools", requireAuth, (_req, res) => {
     const tools = defaultRegistry.list().map((t) => defaultRegistry.toContract(t));
     res.json({ tools });
+  });
+
+  // List connected integrations for the user
+  app.get("/v1/integrations", requireAuth, (req, res) => {
+    const session = (req as any).session;
+    const clients = defaultIntegrations.list(session.userId as any);
+    res.json({ integrations: clients.map((c) => c.connection()) });
+  });
+
+  // Start OAuth flow for a provider
+  app.post("/v1/integrations/connect", requireAuth, (req, res) => {
+    const session = (req as any).session;
+    const { provider, redirectUri } = req.body as { provider?: string; redirectUri?: string };
+    if (!provider) return res.status(400).json({ error: "Missing provider" });
+    const client = defaultIntegrations.create({
+      userId: session.userId as any,
+      integrationId: `int_${crypto.randomUUID()}` as any,
+      provider,
+      scopes: ["read_only"],
+      baseUrl: `https://api.${provider}.com`,
+    });
+    const { authUrl, state, codeVerifier } = client.oauthStart(redirectUri ?? `${req.headers.origin ?? "http://localhost:5173"}/auth/callback`);
+    // Temporarily store verifier keyed by state for callback validation
+    (globalThis as any).__mark_oauth_state ??= new Map();
+    (globalThis as any).__mark_oauth_state.set(state, { codeVerifier, userId: session.userId, provider });
+    res.json({ authUrl, state, provider });
+  });
+
+  // Complete OAuth flow
+  app.post("/v1/integrations/complete", requireAuth, async (req, res) => {
+    const session = (req as any).session;
+    const { provider, state, code, codeVerifier } = req.body as { provider?: string; state?: string; code?: string; codeVerifier?: string };
+    if (!provider || !state || !code) {
+      return res.status(400).json({ error: "Missing provider, state, or code" });
+    }
+    const store = (globalThis as any).__mark_oauth_state as Map<string, any>;
+    const entry = store.get(state);
+    if (!entry || entry.userId !== session.userId || entry.provider !== provider) {
+      return res.status(400).json({ error: "Invalid OAuth state" });
+    }
+    const client = defaultIntegrations.create({
+      userId: session.userId as any,
+      integrationId: `int_${crypto.randomUUID()}` as any,
+      provider,
+      scopes: ["read_only"],
+    });
+    try {
+      const result = await client.oauthComplete(code, state, codeVerifier ?? entry.codeVerifier);
+      store.delete(state);
+      res.json({ connected: true, integration: result });
+    } catch (err: any) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  // Disconnect an integration
+  app.post("/v1/integrations/:provider/disconnect", requireAuth, async (req, res) => {
+    const session = (req as any).session;
+    const provider = req.params.provider;
+    const client = defaultIntegrations.get(session.userId as any, provider);
+    if (!client) return res.status(404).json({ error: "Integration not connected" });
+    await client.disconnect();
+    defaultIntegrations.remove(session.userId as any, provider);
+    res.json({ disconnected: true, provider });
+  });
+
+  // Execute an integration-backed tool
+  app.post("/v1/integrations/execute", requireAuth, async (req, res) => {
+    const session = (req as any).session;
+    const { toolId, input } = req.body as { toolId?: string; input?: unknown };
+    if (!toolId) return res.status(400).json({ error: "Missing toolId" });
+    const tool = defaultRegistry.get(toolId);
+    if (!tool) return res.status(404).json({ error: "Tool not found" });
+    // Integration-backed tools require userId + provider in input
+    const fullInput = { ...(input ?? {}), userId: session.userId, provider: (input as any)?.provider ?? "email" };
+    try {
+      const result = await defaultRegistry.execute(toolId, fullInput);
+      res.json({ toolId, result });
+    } catch (err: any) {
+      res.status(400).json({ error: err.message });
+    }
   });
 
   // Policy decision preview
