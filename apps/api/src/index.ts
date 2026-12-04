@@ -389,7 +389,7 @@ export function createApp() {
 
     let targetConvId = conversationId;
     if (!targetConvId) {
-      const conv = defaultOrchestrator.createConversation(ctx.userId as any, ctx.deviceId as any, "Conversation");
+      const conv = defaultOrchestrator.createConversation(ctx.userId as any, ctx.deviceId as any, "Conversation", ctx.accountId);
       targetConvId = conv.id as any;
     }
 
@@ -400,6 +400,7 @@ export function createApp() {
       userId: ctx.userId as any,
       deviceId: ctx.deviceId as any,
       conversationId: targetConvId as any,
+      accountId: ctx.accountId,
       interpretation,
     });
 
@@ -425,50 +426,56 @@ export function createApp() {
   });
 
   // Get task state
-  app.get("/v1/tasks/:id", requireAuth, (req, res) => {
+  app.get("/v1/tasks/:id", requireAuth, async (req, res) => {
     const ctx = (req as any).authContext;
-    const task = defaultOrchestrator.getTask(req.params.id);
+    const task = await defaultOrchestrator.getTaskAsync(req.params.id);
     if (!task) return res.status(404).json({ error: "Task not found" });
     // Tenant ownership enforcement: user can only read their own tasks.
     if (task.userId !== ctx.userId) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+    if (ctx.accountId && task.accountId && task.accountId !== ctx.accountId) {
       return res.status(403).json({ error: "Forbidden" });
     }
     res.json({ task });
   });
 
   // List tasks for user
-  app.get("/v1/tasks", requireAuth, (req, res) => {
+  app.get("/v1/tasks", requireAuth, async (req, res) => {
     const ctx = (req as any).authContext;
-    const tasks = defaultOrchestrator.listTasks(ctx.userId);
+    const { accountId } = req.query as { accountId?: string };
+    const tasks = await defaultOrchestrator.listTasksAsync(ctx.userId as any, accountId ?? ctx.accountId);
     res.json({ tasks });
   });
 
   // Confirm a pending task
-  app.post("/v1/tasks/:id/confirm", requireAuth, (req, res) => {
+  app.post("/v1/tasks/:id/confirm", requireAuth, async (req, res) => {
     const ctx = (req as any).authContext;
-    const { task, confirmed } = defaultOrchestrator.confirmTask(req.params.id, ctx.session.id);
+    const { task, confirmed } = await defaultOrchestrator.confirmTaskAsync(req.params.id, ctx.userId as any);
     if (!confirmed) return res.status(409).json({ error: "Task not awaiting confirmation" });
     res.json({ task });
   });
 
   // Cancel a task
-  app.post("/v1/tasks/:id/cancel", requireAuth, (req, res) => {
+  app.post("/v1/tasks/:id/cancel", requireAuth, async (req, res) => {
     const ctx = (req as any).authContext;
-    const task = defaultOrchestrator.getTask(req.params.id);
+    const task = await defaultOrchestrator.getTaskAsync(req.params.id);
     if (!task) return res.status(404).json({ error: "Task not found" });
     if (task.userId !== ctx.userId) return res.status(403).json({ error: "Forbidden" });
-    const cancelled = defaultOrchestrator.cancelTask(req.params.id, ctx.session.id);
+    if (ctx.accountId && task.accountId && task.accountId !== ctx.accountId) return res.status(403).json({ error: "Forbidden" });
+    const cancelled = await defaultOrchestrator.cancelTaskAsync(req.params.id, ctx.userId as any);
     res.json({ task: cancelled });
   });
 
   // Execute next step of a task
   app.post("/v1/tasks/:id/execute", requireAuth, async (req, res) => {
     const ctx = (req as any).authContext;
-    const task = defaultOrchestrator.getTask(req.params.id);
+    const task = await defaultOrchestrator.getTaskAsync(req.params.id);
     if (!task) return res.status(404).json({ error: "Task not found" });
     if (task.userId !== ctx.userId) return res.status(403).json({ error: "Forbidden" });
+    if (ctx.accountId && task.accountId && task.accountId !== ctx.accountId) return res.status(403).json({ error: "Forbidden" });
     try {
-      const out = await defaultOrchestrator.executeStep(req.params.id, ctx.session.id, "web");
+      const out = await defaultOrchestrator.executeStep(req.params.id, ctx.userId as any, "web");
       res.json(out);
     } catch (err: any) {
       res.status(400).json({ error: err.message });

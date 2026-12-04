@@ -15,6 +15,7 @@ import { defaultKnowledge } from "../../knowledge/src/index.ts";
 import { defaultAnalytics } from "../../analytics/src/index.ts";
 import { defaultRoutines } from "../../routines/src/index.ts";
 import { defaultApprovals } from "../../approvals/src/index.ts";
+import { defaultOrchestrator } from "../../orchestrator/src/index.ts";
 import { defaultHandoff } from "../../approvals/src/index.ts";
 import { defaultVision } from "../../vision/src/index.ts";
 import { defaultConnected } from "../../connected/src/index.ts";
@@ -31,9 +32,11 @@ import {
   type TestSuiteResult,
 } from "./reporter.ts";
 
-// Use fixed UUIDs for determinism.
-const UUID1 = "11111111-1111-1111-1111-111111111111";
-const UUID2 = "22222222-2222-2222-2222-222222222222";
+// Use fixed UUIDs for determinism (valid UUID v4).
+const UUID1 = "11111111-1111-4111-8111-111111111111";
+const UUID2 = "22222222-2222-4222-8222-222222222222";
+const DEV1 = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+const DEV2 = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 
 async function runAuthSuite(): Promise<TestSuiteResult> {
   return runSuite({
@@ -1561,6 +1564,161 @@ async function runPhase3Suite(): Promise<TestSuiteResult> {
   });
 }
 
+async function runOrchestratorSuite(): Promise<TestSuiteResult> {
+  return runSuite({
+    name: "orchestrator",
+    tests: [
+      test("create conversation with accountId", () => {
+        const conv = defaultOrchestrator.createConversation(UUID1 as any, DEV1 as any, "Test Conv", "acct-1" as any);
+        assert(conv.userId === UUID1, "userId set");
+        assert(conv.accountId === "acct-1", "accountId set");
+        assert(conv.deviceId === DEV1, "deviceId set");
+      }),
+      test("create task with confirmation card", () => {
+        const { task, confirmationCard } = defaultOrchestrator.createTask({
+          userId: UUID1 as any,
+          deviceId: DEV1 as any,
+          accountId: "acct-1" as any,
+          interpretation: {
+            goal: "send email",
+            intent: "send email to user",
+            risk: "write",
+            tools: ["email_send"],
+            ambiguity: [],
+            planSteps: [{ action: "send email", tool: "email_send", risk: "write" }],
+          },
+        });
+        assert(task.goal === "send email", "task goal set");
+        assert(task.state === "waiting_for_confirmation", "task waiting for confirmation");
+        assert(confirmationCard !== undefined, "confirmation card created");
+        assert(confirmationCard!.action === "send email", "confirmation card action set");
+      }),
+      test("create task without confirmation for read-only", () => {
+        const { task, confirmationCard } = defaultOrchestrator.createTask({
+          userId: UUID1 as any,
+          deviceId: DEV1 as any,
+          interpretation: {
+            goal: "read file",
+            intent: "read file contents",
+            risk: "read",
+            tools: [],
+            ambiguity: [],
+            planSteps: [{ action: "read file", risk: "read" }],
+          },
+        });
+        assert(task.state === "planned", "task planned for read-only");
+        assert(confirmationCard === undefined, "no confirmation card for read-only");
+      }),
+      test("list tasks for user", () => {
+        defaultOrchestrator.createTask({
+          userId: UUID1 as any,
+          deviceId: DEV1 as any,
+          interpretation: {
+            goal: "task 1", intent: "t1", risk: "read",
+            tools: [], ambiguity: [],
+            planSteps: [{ action: "read", risk: "read" }],
+          },
+        });
+        defaultOrchestrator.createTask({
+          userId: UUID2 as any,
+          deviceId: DEV2 as any,
+          interpretation: {
+            goal: "task 2", intent: "t2", risk: "read",
+            tools: [], ambiguity: [],
+            planSteps: [{ action: "read", risk: "read" }],
+          },
+        });
+        const tasks1 = defaultOrchestrator.listTasks(UUID1 as any);
+        assert(tasks1.length >= 1, "tasks listed for user 1");
+        const tasks2 = defaultOrchestrator.listTasks(UUID2 as any);
+        assert(tasks2.length >= 1, "tasks listed for user 2");
+      }),
+      test("list tasks respects accountId filter", () => {
+        defaultOrchestrator.createTask({
+          userId: UUID1 as any,
+          deviceId: DEV1 as any,
+          accountId: "acct-a" as any,
+          interpretation: {
+            goal: "task a", intent: "ta", risk: "read",
+            tools: [], ambiguity: [],
+            planSteps: [{ action: "read", risk: "read" }],
+          },
+        });
+        defaultOrchestrator.createTask({
+          userId: UUID1 as any,
+          deviceId: DEV1 as any,
+          accountId: "acct-b" as any,
+          interpretation: {
+            goal: "task b", intent: "tb", risk: "read",
+            tools: [], ambiguity: [],
+            planSteps: [{ action: "read", risk: "read" }],
+          },
+        });
+        const listA = defaultOrchestrator.listTasks(UUID1 as any, "acct-a" as any);
+        assert(listA.length === 1, "only task a for acct-a");
+        assert(listA[0]!.goal === "task a", "task a goal correct");
+        const listB = defaultOrchestrator.listTasks(UUID1 as any, "acct-b" as any);
+        assert(listB.length === 1, "only task b for acct-b");
+        assert(listB[0]!.goal === "task b", "task b goal correct");
+      }),
+      test("confirm pending task", () => {
+        const { task } = defaultOrchestrator.createTask({
+          userId: UUID1 as any,
+          deviceId: DEV1 as any,
+          interpretation: {
+            goal: "confirmable task", intent: "ct", risk: "write",
+            tools: [], ambiguity: [],
+            planSteps: [{ action: "do something", risk: "write" }],
+          },
+        });
+        assert(task.state === "waiting_for_confirmation", "task awaiting confirmation");
+        const { task: confirmedTask, confirmed: wasConfirmed } = defaultOrchestrator.confirmTask(task.id, UUID1 as any);
+        assert(wasConfirmed === true, "confirmation succeeded");
+        assert(confirmedTask.state === "executing", "task now executing");
+      }),
+      test("confirm non-pending task returns false", () => {
+        const { task } = defaultOrchestrator.createTask({
+          userId: UUID1 as any,
+          deviceId: DEV1 as any,
+          interpretation: {
+            goal: "read-only task", intent: "rt", risk: "read",
+            tools: [], ambiguity: [],
+            planSteps: [{ action: "read", risk: "read" }],
+          },
+        });
+        const { confirmed } = defaultOrchestrator.confirmTask(task.id, UUID1 as any);
+        assert(confirmed === false, "confirmation rejected for non-pending task");
+      }),
+      test("cancel task", () => {
+        const { task } = defaultOrchestrator.createTask({
+          userId: UUID1 as any,
+          deviceId: DEV1 as any,
+          interpretation: {
+            goal: "cancellable task", intent: "ct", risk: "read",
+            tools: [], ambiguity: [],
+            planSteps: [{ action: "read", risk: "read" }],
+          },
+        });
+        const cancelled = defaultOrchestrator.cancelTask(task.id, UUID1 as any);
+        assert(cancelled.state === "cancelled", "task cancelled");
+      }),
+      test("getTask returns undefined for nonexistent", () => {
+        const task = defaultOrchestrator.getTask("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+        assert(task === undefined, "nonexistent task returns undefined");
+      }),
+      test("append and get messages", () => {
+        const conv = defaultOrchestrator.createConversation(UUID1 as any, DEV1 as any, "Msg Conv");
+        const msg = defaultOrchestrator.appendMessage(conv.id, "user", "hello");
+        assert(msg.content === "hello", "message content set");
+        assert(msg.role === "user", "message role set");
+        const msgs = defaultOrchestrator.getMessages(conv.id);
+        assert(msgs.length === 1, "one message stored");
+        assert(msgs[0]!.content === "hello", "message content retrievable");
+      }),
+    ],
+  });
+}
+
 async function main(): Promise<void> {
   const suites = await Promise.all([
     runAuthSuite(),
@@ -1577,6 +1735,7 @@ async function main(): Promise<void> {
     runVisionSuite(),
     runConnectedSuite(),
     runObservabilitySuite(),
+    runOrchestratorSuite(),
     runPhase2Suite(),
     runPhase3Suite(),
   ]);
