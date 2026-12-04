@@ -1,6 +1,5 @@
 import express from "express";
 import cors from "cors";
-import { randomUUID } from "crypto";
 import {
   Contracts,
   nowIso,
@@ -21,6 +20,20 @@ import { defaultConnected } from "../../../packages/connected/src/index.ts";
 import { defaultObservability } from "../../../packages/observability/src/index.ts";
 
 // ---------------------------------------------------------------------------
+// Phase 1+2 security: cookie + CSRF configuration
+// ---------------------------------------------------------------------------
+
+const COOKIE_OPTIONS = {
+  httpOnly: true,
+  sameSite: "lax" as const,
+  secure: process.env.NODE_ENV === "production",
+  path: "/",
+} as const;
+
+const ACCESS_TOKEN_COOKIE = "access_token";
+const CSRF_TOKEN_COOKIE = "csrf_token";
+
+// ---------------------------------------------------------------------------
 // Simple keyword-based interpreter (stand-in for the model layer).
 // A real integration would call the model gateway (spec section 3.3).
 // ---------------------------------------------------------------------------
@@ -32,7 +45,13 @@ function interpret(request: InterpretRequest) {
   let risk: string = "read";
   let tools: string[] = [];
   const ambiguity: string[] = [];
-  const planSteps: Array<{ action: string; tool?: string; risk: string; expectedResult?: string; verification?: string }> = [];
+  const planSteps: Array<{
+    action: string;
+    tool?: string;
+    risk: string;
+    expectedResult?: string;
+    verification?: string;
+  }> = [];
 
   if (text.includes("calendar") || text.includes("schedule")) {
     intent = "calendar_query";
@@ -66,77 +85,331 @@ function interpret(request: InterpretRequest) {
 }
 
 // ---------------------------------------------------------------------------
+// Cookie / CSRF helpers
+// ---------------------------------------------------------------------------
+
+function parseCookies(req: express.Request): Record<string, string> {
+  const header = req.headers.cookie ?? "";
+  const cookies: Record<string, string> = {};
+  for (const part of header.split(";")) {
+    const [name, ...valueParts] = part.split("=");
+    if (name) cookies[name.trim()] = valueParts.join("=");
+  }
+  return cookies;
+}
+
+function getAccessToken(req: express.Request): string | undefined {
+  // 1) Authorization: Bearer <token>
+  const auth = req.headers.authorization;
+  if (auth && auth.startsWith("Bearer ")) return auth.slice(7);
+  // 2) HttpOnly cookie
+  const cookies = parseCookies(req);
+  return cookies[ACCESS_TOKEN_COOKIE] || undefined;
+}
+
+function getCsrfToken(req: express.Request): string | undefined {
+  const header = req.headers["x-csrf-token"];
+  if (header) return Array.isArray(header) ? header[0] : header;
+  const cookies = parseCookies(req);
+  return cookies[CSRF_TOKEN_COOKIE] || undefined;
+}
+
+function setCookie(res: express.Response, name: string, value: string, maxAgeSeconds?: number) {
+  const attrs = [`${name}=${value}`, `Path=${COOKIE_OPTIONS.path}`, `HttpOnly`];
+  if (COOKIE_OPTIONS.secure) attrs.push("Secure");
+  attrs.push(`SameSite=${COOKIE_OPTIONS.sameSite}`);
+  if (maxAgeSeconds !== undefined) attrs.push(`Max-Age=${maxAgeSeconds}`);
+  res.append("Set-Cookie", attrs.join("; "));
+}
+
+function clearCookie(res: express.Response, name: string) {
+  res.append("Set-Cookie", `${name}=; Path=${COOKIE_OPTIONS.path}; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=${COOKIE_OPTIONS.sameSite}${COOKIE_OPTIONS.secure ? "; Secure" : ""}`);
+}
+
+function isStateChanging(req: express.Request): boolean {
+  return ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"].includes(req.method);
+}
+
+// ---------------------------------------------------------------------------
+// Authentication middleware
+//
+// Derives userId / accountId / deviceId from a validated server-side session.
+// Never trusts caller-supplied identity in JSON, query params, or headers.
+// ---------------------------------------------------------------------------
+
+async function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  // CSRF protection for state-changing requests (double-submit cookie pattern).
+  if (isStateChanging(req)) {
+    const cookieCsrf = parseCookies(req)[CSRF_TOKEN_COOKIE];
+    const headerCsrf = getCsrfToken(req);
+    if (!cookieCsrf || !headerCsrf || cookieCsrf !== headerCsrf) {
+      return res.status(403).json({ error: "CSRF token missing or mismatched" });
+    }
+  }
+
+  const accessToken = getAccessToken(req);
+  if (!accessToken) {
+    return res.status(401).json({ error: "Missing access token" });
+  }
+
+  const session = await defaultAuth.validateSession(accessToken);
+  if (!session) {
+    clearCookie(res, ACCESS_TOKEN_COOKIE);
+    return res.status(401).json({ error: "Invalid or expired session" });
+  }
+
+  // Device must not be revoked.
+  const device = await defaultAuth.getDevice(session.deviceId);
+  if (!device || device.revoked) {
+    await defaultAuth.revokeSession(accessToken);
+    clearCookie(res, ACCESS_TOKEN_COOKIE);
+    return res.status(401).json({ error: "Device revoked" });
+  }
+
+  // Identity is derived solely from the verified session — never from the request body.
+  (req as any).authContext = {
+    userId: session.userId,
+    accountId: session.accountId,
+    deviceId: session.deviceId,
+    session,
+  };
+  next();
+}
+
+// ---------------------------------------------------------------------------
 // App
 // ---------------------------------------------------------------------------
 
 export function createApp() {
   const app = express();
-  app.use(cors());
+  app.use(cors({ credentials: true }));
   app.use(express.json());
 
-  // In-memory session store keyed by a simple device id header.
-  const deviceSessions = new Map<string, string>(); // deviceId -> sessionId
+  // ---------------------------------------------------------------------------
+  // Auth: registration
+  // ---------------------------------------------------------------------------
 
-  function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
-    const sessionId = req.headers["x-session-id"] as string | undefined;
-    const deviceId = req.headers["x-device-id"] as string | undefined;
-    if (!sessionId) return res.status(401).json({ error: "Missing x-session-id" });
-    const session = defaultAuth.validateSession(sessionId);
-    if (!session) return res.status(401).json({ error: "Invalid or expired session" });
-    (req as any).session = session;
-    (req as any).deviceId = deviceId ?? session.deviceId;
-    next();
-  }
-
-  // Health
-  app.get("/health", (_req, res) => {
-    res.json({ status: "ok", service: "mark-api", time: nowIso() });
+  app.post("/v1/auth/register", async (req, res) => {
+    const { email, password, accountType } = req.body as {
+      email?: string; password?: string; accountType?: "personal" | "business" | "organization";
+    };
+    if (!email || !password) {
+      return res.status(400).json({ error: "Missing email or password" });
+    }
+    try {
+      const result = await defaultAuth.register({
+        email,
+        password,
+        accountType: accountType ?? "personal",
+      });
+      const maxAge = Math.floor((new Date(result.expiresAt).getTime() - Date.now()) / 1000);
+      setCookie(res, ACCESS_TOKEN_COOKIE, result.accessToken, maxAge > 0 ? maxAge : 0);
+      const csrf = crypto.randomUUID();
+      setCookie(res, CSRF_TOKEN_COOKIE, csrf, maxAge > 0 ? maxAge : 0);
+      return res.json({
+        user: result.user,
+        expiresAt: result.expiresAt,
+        refreshToken: result.refreshToken,
+      });
+    } catch (err: any) {
+      return res.status(400).json({ error: err.message });
+    }
   });
 
-  // Create / resolve a session for a device
-  app.post("/v1/session", (req, res) => {
-    const { userId, deviceId } = req.body as { userId?: string; deviceId?: string };
-    const uid = userId ?? randomUUID() as any;
-    const did = deviceId ?? randomUUID() as any;
-    // Pair device
-    defaultAuth.pairDevice(uid, did, "web");
-    const session = defaultAuth.createSession(uid, did);
-    deviceSessions.set(did, session.id);
-    res.json({ sessionId: session.id, userId: uid, deviceId: did, expiresAt: session.expiresAt });
+  // ---------------------------------------------------------------------------
+  // Auth: login
+  // ---------------------------------------------------------------------------
+
+  app.post("/v1/auth/login", async (req, res) => {
+    const { email, password, deviceId, platform } = req.body as {
+      email?: string; password?: string; deviceId?: string; platform?: string;
+    };
+    if (!email || !password || !deviceId) {
+      return res.status(400).json({ error: "Missing email, password, or deviceId" });
+    }
+    try {
+      const result = await defaultAuth.login({
+        email,
+        password,
+        deviceId: deviceId as any,
+        platform,
+      });
+      const maxAge = Math.floor((new Date(result.expiresAt).getTime() - Date.now()) / 1000);
+      setCookie(res, ACCESS_TOKEN_COOKIE, result.accessToken, maxAge > 0 ? maxAge : 0);
+      const csrf = crypto.randomUUID();
+      setCookie(res, CSRF_TOKEN_COOKIE, csrf, maxAge > 0 ? maxAge : 0);
+      return res.json({
+        user: result.user,
+        expiresAt: result.expiresAt,
+        refreshToken: result.refreshToken,
+      });
+    } catch (err: any) {
+      return res.status(400).json({ error: err.message });
+    }
   });
 
+  // ---------------------------------------------------------------------------
+  // Auth: refresh token rotation
+  // ---------------------------------------------------------------------------
+
+  app.post("/v1/auth/refresh", async (req, res) => {
+    const { refreshToken } = req.body as { refreshToken?: string };
+    if (!refreshToken) return res.status(400).json({ error: "Missing refreshToken" });
+    try {
+      const result = await defaultAuth.refresh(refreshToken);
+      if (!result) {
+        return res.status(401).json({ error: "Refresh token invalid or expired" });
+      }
+      const maxAge = Math.floor((new Date(result.expiresAt).getTime() - Date.now()) / 1000);
+      setCookie(res, ACCESS_TOKEN_COOKIE, result.accessToken, maxAge > 0 ? maxAge : 0);
+      const csrf = crypto.randomUUID();
+      setCookie(res, CSRF_TOKEN_COOKIE, csrf, maxAge > 0 ? maxAge : 0);
+      return res.json({
+        user: result.user,
+        expiresAt: result.expiresAt,
+        refreshToken: result.refreshToken,
+      });
+    } catch (err: any) {
+      return res.status(400).json({ error: err.message });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Auth: logout (revoke current session)
+  // ---------------------------------------------------------------------------
+
+  app.post("/v1/auth/logout", requireAuth, async (req, res) => {
+    const ctx = (req as any).authContext;
+    await defaultAuth.revokeSession(ctx.session.id);
+    clearCookie(res, ACCESS_TOKEN_COOKIE);
+    clearCookie(res, CSRF_TOKEN_COOKIE);
+    return res.json({ loggedOut: true });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Auth: logout-all (revoke all sessions for the user)
+  // ---------------------------------------------------------------------------
+
+  app.post("/v1/auth/logout-all", requireAuth, async (req, res) => {
+    const ctx = (req as any).authContext;
+    const revoked = await defaultAuth.revokeAllSessions(ctx.userId);
+    await defaultAuth.revokeAllRefreshTokens(ctx.userId);
+    clearCookie(res, ACCESS_TOKEN_COOKIE);
+    clearCookie(res, CSRF_TOKEN_COOKIE);
+    return res.json({ loggedOut: true, sessionsRevoked: revoked });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Auth: get current session
+  // ---------------------------------------------------------------------------
+
+  app.get("/v1/auth/session", requireAuth, (req, res) => {
+    const ctx = (req as any).authContext;
+    return res.json({
+      userId: ctx.userId,
+      accountId: ctx.accountId,
+      deviceId: ctx.deviceId,
+      expiresAt: ctx.session.expiresAt,
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Auth: device management
+  // ---------------------------------------------------------------------------
+
+  // Register a new device (generates an out-of-band pairing code).
+  app.post("/v1/auth/devices/register", requireAuth, (req, res) => {
+    const ctx = (req as any).authContext;
+    const { platform, publicKey } = req.body as { platform?: string; publicKey?: string };
+    if (!platform) return res.status(400).json({ error: "Missing platform" });
+    try {
+      const { device, pairingCode, pairingCodeExpiresAt } = defaultAuth.registerDevice({
+        userId: ctx.userId,
+        accountId: ctx.accountId,
+        platform,
+        publicKey: publicKey ?? null,
+      });
+      return res.json({ device, pairingCode, pairingCodeExpiresAt });
+    } catch (err: any) {
+      return res.status(400).json({ error: err.message });
+    }
+  });
+
+  // Complete out-of-band pairing with a pairing code.
+  app.post("/v1/auth/devices/pair", requireAuth, async (req, res) => {
+    const ctx = (req as any).authContext;
+    const { deviceId, pairingCode } = req.body as { deviceId?: string; pairingCode?: string };
+    if (!deviceId || !pairingCode) {
+      return res.status(400).json({ error: "Missing deviceId or pairingCode" });
+    }
+    const device = await defaultAuth.completePairing(deviceId as any, pairingCode);
+    if (!device) return res.status(400).json({ error: "Invalid or expired pairing code" });
+    if (device.userId !== ctx.userId) {
+      return res.status(403).json({ error: "Device does not belong to this user" });
+    }
+    return res.json({ device });
+  });
+
+  // List devices for the authenticated user.
+  app.get("/v1/auth/devices", requireAuth, async (req, res) => {
+    const ctx = (req as any).authContext;
+    const devices = await defaultAuth.listDevices(ctx.userId);
+    return res.json({ devices });
+  });
+
+  // Revoke a device (and all its sessions/refresh tokens).
+  app.delete("/v1/auth/devices/:deviceId", requireAuth, async (req, res) => {
+    const ctx = (req as any).authContext;
+    const deviceId = req.params.deviceId;
+    const device = await defaultAuth.getDevice(deviceId as any);
+    if (!device) return res.status(404).json({ error: "Device not found" });
+    if (device.userId !== ctx.userId) {
+      return res.status(403).json({ error: "Device does not belong to this user" });
+    }
+    await defaultAuth.revokeDevice(deviceId as any);
+    clearCookie(res, ACCESS_TOKEN_COOKIE);
+    clearCookie(res, CSRF_TOKEN_COOKIE);
+    return res.json({ revoked: true, deviceId });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Legacy session endpoint (removed: trusted caller-supplied identity).
+  // Replaced by /v1/auth/register and /v1/auth/login above.
+  // ---------------------------------------------------------------------------
+
+  // ---------------------------------------------------------------------------
   // Conversation: interpret + create task (+ auto-execute read-only steps)
+  // ---------------------------------------------------------------------------
+
   app.post("/v1/conversation", requireAuth, async (req, res) => {
     const { text, conversationId } = req.body as { text?: string; conversationId?: string };
-    const session = (req as any).session;
-    const deviceId = (req as any).deviceId;
+    const ctx = (req as any).authContext;
 
     if (!text) return res.status(400).json({ error: "Missing text" });
 
-    // Ensure a conversation exists
     let targetConvId = conversationId;
     if (!targetConvId) {
-      const conv = defaultOrchestrator.createConversation(session.userId as any, deviceId as any, "Conversation");
+      const conv = defaultOrchestrator.createConversation(ctx.userId as any, ctx.deviceId as any, "Conversation", ctx.accountId);
       targetConvId = conv.id as any;
     }
 
     defaultOrchestrator.appendMessage(targetConvId as any, "user", text);
 
-    const interpretation = interpret({ text, userId: session.userId as any, deviceId: deviceId as any, conversationId: targetConvId as any });
+    const interpretation = interpret({ text, userId: ctx.userId as any, deviceId: ctx.deviceId as any, conversationId: targetConvId as any });
     const { task, confirmationCard } = defaultOrchestrator.createTask({
-      userId: session.userId as any,
-      deviceId: deviceId as any,
+      userId: ctx.userId as any,
+      deviceId: ctx.deviceId as any,
       conversationId: targetConvId as any,
+      accountId: ctx.accountId,
       interpretation,
     });
 
     defaultOrchestrator.appendMessage(targetConvId as any, "assistant", `I'll help with: ${task.goal}`);
 
-    // Auto-execute read-only steps when no confirmation is required.
     let stepResults: any[] = [];
     if (task.state === "executing" || task.state === "planned") {
       try {
-        const out = await defaultOrchestrator.executeStep(task.id, session.id, "web");
+        const out = await defaultOrchestrator.executeStep(task.id, ctx.session.id, "web");
         stepResults.push({ step: out.step, result: out.result });
       } catch (err: any) {
         stepResults.push({ error: err.message });
@@ -153,39 +426,56 @@ export function createApp() {
   });
 
   // Get task state
-  app.get("/v1/tasks/:id", requireAuth, (req, res) => {
-    const task = defaultOrchestrator.getTask(req.params.id);
+  app.get("/v1/tasks/:id", requireAuth, async (req, res) => {
+    const ctx = (req as any).authContext;
+    const task = await defaultOrchestrator.getTaskAsync(req.params.id);
     if (!task) return res.status(404).json({ error: "Task not found" });
+    // Tenant ownership enforcement: user can only read their own tasks.
+    if (task.userId !== ctx.userId) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+    if (ctx.accountId && task.accountId && task.accountId !== ctx.accountId) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
     res.json({ task });
   });
 
   // List tasks for user
-  app.get("/v1/tasks", requireAuth, (req, res) => {
-    const session = (req as any).session;
-    const tasks = defaultOrchestrator.listTasks(session.userId as any);
+  app.get("/v1/tasks", requireAuth, async (req, res) => {
+    const ctx = (req as any).authContext;
+    const { accountId } = req.query as { accountId?: string };
+    const tasks = await defaultOrchestrator.listTasksAsync(ctx.userId as any, accountId ?? ctx.accountId);
     res.json({ tasks });
   });
 
   // Confirm a pending task
-  app.post("/v1/tasks/:id/confirm", requireAuth, (req, res) => {
-    const session = (req as any).session;
-    const { task, confirmed } = defaultOrchestrator.confirmTask(req.params.id, session.id);
+  app.post("/v1/tasks/:id/confirm", requireAuth, async (req, res) => {
+    const ctx = (req as any).authContext;
+    const { task, confirmed } = await defaultOrchestrator.confirmTaskAsync(req.params.id, ctx.userId as any);
     if (!confirmed) return res.status(409).json({ error: "Task not awaiting confirmation" });
     res.json({ task });
   });
 
   // Cancel a task
-  app.post("/v1/tasks/:id/cancel", requireAuth, (req, res) => {
-    const session = (req as any).session;
-    const task = defaultOrchestrator.cancelTask(req.params.id, session.id);
-    res.json({ task });
+  app.post("/v1/tasks/:id/cancel", requireAuth, async (req, res) => {
+    const ctx = (req as any).authContext;
+    const task = await defaultOrchestrator.getTaskAsync(req.params.id);
+    if (!task) return res.status(404).json({ error: "Task not found" });
+    if (task.userId !== ctx.userId) return res.status(403).json({ error: "Forbidden" });
+    if (ctx.accountId && task.accountId && task.accountId !== ctx.accountId) return res.status(403).json({ error: "Forbidden" });
+    const cancelled = await defaultOrchestrator.cancelTaskAsync(req.params.id, ctx.userId as any);
+    res.json({ task: cancelled });
   });
 
   // Execute next step of a task
   app.post("/v1/tasks/:id/execute", requireAuth, async (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
+    const task = await defaultOrchestrator.getTaskAsync(req.params.id);
+    if (!task) return res.status(404).json({ error: "Task not found" });
+    if (task.userId !== ctx.userId) return res.status(403).json({ error: "Forbidden" });
+    if (ctx.accountId && task.accountId && task.accountId !== ctx.accountId) return res.status(403).json({ error: "Forbidden" });
     try {
-      const out = await defaultOrchestrator.executeStep(req.params.id, session.id, "web");
+      const out = await defaultOrchestrator.executeStep(req.params.id, ctx.userId as any, "web");
       res.json(out);
     } catch (err: any) {
       res.status(400).json({ error: err.message });
@@ -197,7 +487,6 @@ export function createApp() {
     const deviceId = _req.params.deviceId;
     const capabilities = [
       { deviceId, capability: "chat", available: true },
-      { deviceId, capability: "voice", available: true },
       { deviceId, capability: "web_search", available: true },
       { deviceId, capability: "calendar_read", available: true },
       { deviceId, capability: "document_extract", available: true },
@@ -214,44 +503,45 @@ export function createApp() {
 
   // List connected integrations for the user
   app.get("/v1/integrations", requireAuth, (req, res) => {
-    const session = (req as any).session;
-    const clients = defaultIntegrations.list(session.userId as any);
+    const ctx = (req as any).authContext;
+    const clients = defaultIntegrations.list(ctx.userId as any, ctx.accountId as any);
     res.json({ integrations: clients.map((c) => c.connection()) });
   });
 
   // Start OAuth flow for a provider
   app.post("/v1/integrations/connect", requireAuth, (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
     const { provider, redirectUri } = req.body as { provider?: string; redirectUri?: string };
     if (!provider) return res.status(400).json({ error: "Missing provider" });
     const client = defaultIntegrations.create({
-      userId: session.userId as any,
+      userId: ctx.userId as any,
+      accountId: ctx.accountId as any,
       integrationId: `int_${crypto.randomUUID()}` as any,
       provider,
       scopes: ["read_only"],
       baseUrl: `https://api.${provider}.com`,
     });
     const { authUrl, state, codeVerifier } = client.oauthStart(redirectUri ?? `${req.headers.origin ?? "http://localhost:5173"}/auth/callback`);
-    // Temporarily store verifier keyed by state for callback validation
     (globalThis as any).__mark_oauth_state ??= new Map();
-    (globalThis as any).__mark_oauth_state.set(state, { codeVerifier, userId: session.userId, provider });
+    (globalThis as any).__mark_oauth_state.set(state, { codeVerifier, userId: ctx.userId, provider });
     res.json({ authUrl, state, provider });
   });
 
   // Complete OAuth flow
   app.post("/v1/integrations/complete", requireAuth, async (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
     const { provider, state, code, codeVerifier } = req.body as { provider?: string; state?: string; code?: string; codeVerifier?: string };
     if (!provider || !state || !code) {
       return res.status(400).json({ error: "Missing provider, state, or code" });
     }
     const store = (globalThis as any).__mark_oauth_state as Map<string, any>;
     const entry = store.get(state);
-    if (!entry || entry.userId !== session.userId || entry.provider !== provider) {
+    if (!entry || entry.userId !== ctx.userId || entry.provider !== provider) {
       return res.status(400).json({ error: "Invalid OAuth state" });
     }
     const client = defaultIntegrations.create({
-      userId: session.userId as any,
+      userId: ctx.userId as any,
+      accountId: ctx.accountId as any,
       integrationId: `int_${crypto.randomUUID()}` as any,
       provider,
       scopes: ["read_only"],
@@ -267,24 +557,24 @@ export function createApp() {
 
   // Disconnect an integration
   app.post("/v1/integrations/:provider/disconnect", requireAuth, async (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
     const provider = req.params.provider;
-    const client = defaultIntegrations.get(session.userId as any, provider);
+    const client = defaultIntegrations.get(ctx.userId as any, provider);
     if (!client) return res.status(404).json({ error: "Integration not connected" });
     await client.disconnect();
-    defaultIntegrations.remove(session.userId as any, provider);
+    defaultIntegrations.remove(ctx.userId as any, provider);
+    await defaultAuth.revokeIntegrationToken(ctx.userId as any, provider);
     res.json({ disconnected: true, provider });
   });
 
   // Execute an integration-backed tool
   app.post("/v1/integrations/execute", requireAuth, async (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
     const { toolId, input } = req.body as { toolId?: string; input?: unknown };
     if (!toolId) return res.status(400).json({ error: "Missing toolId" });
     const tool = defaultRegistry.get(toolId);
     if (!tool) return res.status(404).json({ error: "Tool not found" });
-    // Integration-backed tools require userId + provider in input
-    const fullInput = { ...(input ?? {}), userId: session.userId, provider: (input as any)?.provider ?? "email" };
+    const fullInput = { ...(input ?? {}), userId: ctx.userId, provider: (input as any)?.provider ?? "email" };
     try {
       const result = await defaultRegistry.execute(toolId, fullInput);
       res.json({ toolId, result });
@@ -294,14 +584,14 @@ export function createApp() {
   });
 
   // Policy decision preview
-  app.post("/v1/policy/evaluate", requireAuth, (req, res) => {
-    const session = (req as any).session;
+  app.post("/v1/policy/evaluate", requireAuth, async (req, res) => {
+    const ctx = (req as any).authContext;
     const { toolId, input, risk, platform } = req.body as {
       toolId?: string; input?: unknown; risk?: string; platform?: string;
     };
-    const decision = defaultPolicy.evaluate({
-      actor: session.id,
-      accountId: session.userId as any,
+    const decision = await defaultPolicy.evaluate({
+      actor: ctx.session.id,
+      accountId: ctx.accountId,
       toolId: toolId ?? "unknown",
       input: input ?? {},
       risk: (risk ?? "read") as any,
@@ -314,14 +604,16 @@ export function createApp() {
   // Phase 4: Knowledge / RAG
   // ---------------------------------------------------------------------------
   app.post("/v1/knowledge/ingest", requireAuth, async (req, res) => {
-    const session = (req as any).session;
-    const { source, title, content, contentType } = req.body as {
+    const ctx = (req as any).authContext;
+    const { source, title, content, contentType, accountId } = req.body as {
       source?: string; title?: string; content?: string; contentType?: string;
+      accountId?: string;
     };
     if (!source || !content) return res.status(400).json({ error: "Missing source or content" });
     try {
       const document = await defaultKnowledge.ingest({
-        userId: session.userId as any,
+        userId: ctx.userId as any,
+        accountId: accountId ?? ctx.accountId,
         source,
         title,
         content,
@@ -334,14 +626,15 @@ export function createApp() {
   });
 
   app.post("/v1/knowledge/retrieve", requireAuth, async (req, res) => {
-    const session = (req as any).session;
-    const { query, limit, accessScope } = req.body as {
-      query?: string; limit?: number; accessScope?: string;
+    const ctx = (req as any).authContext;
+    const { query, limit, accessScope, accountId } = req.body as {
+      query?: string; limit?: number; accessScope?: string; accountId?: string;
     };
     if (!query) return res.status(400).json({ error: "Missing query" });
     try {
       const results = await defaultKnowledge.retrieve({
-        userId: session.userId as any,
+        userId: ctx.userId as any,
+        accountId: accountId ?? ctx.accountId,
         query,
         limit: limit ?? 5,
         accessScope,
@@ -352,17 +645,53 @@ export function createApp() {
     }
   });
 
-  app.get("/v1/knowledge/documents", requireAuth, (_req, res) => {
-    const session = (_req as any).session;
-    const documents = defaultKnowledge.listDocuments(session.userId as any);
+  app.get("/v1/knowledge/documents", requireAuth, async (_req, res) => {
+    const ctx = (_req as any).authContext;
+    const { accountId } = _req.query as { accountId?: string };
+    const documents = await defaultKnowledge.listDocumentsAsync(ctx.userId as any, accountId ?? ctx.accountId);
     res.json({ documents });
+  });
+
+  app.get("/v1/knowledge/documents/:id", requireAuth, async (_req, res) => {
+    const ctx = (_req as any).authContext;
+    const document = await defaultKnowledge.getDocumentAsync(_req.params.id);
+    if (!document) return res.status(404).json({ error: "Document not found" });
+    // Tenant ownership enforcement.
+    if (document.userId !== ctx.userId) return res.status(403).json({ error: "Forbidden" });
+    if (ctx.accountId && document.accountId && document.accountId !== ctx.accountId) return res.status(403).json({ error: "Forbidden" });
+    res.json({ document });
+  });
+
+  app.patch("/v1/knowledge/documents/:id", requireAuth, async (_req, res) => {
+    const ctx = (_req as any).authContext;
+    const { accountId } = _req.query as { accountId?: string };
+    const { title, accessScope, version, owner, contentType } = _req.body as {
+      title?: string; accessScope?: string; version?: string; owner?: string; contentType?: string;
+    };
+    const updates: Record<string, unknown> = {};
+    if (title !== undefined) updates.title = title;
+    if (accessScope !== undefined) updates.accessScope = accessScope;
+    if (version !== undefined) updates.version = version;
+    if (owner !== undefined) updates.owner = owner;
+    if (contentType !== undefined) updates.contentType = contentType;
+    const document = await defaultKnowledge.updateDocument(_req.params.id, updates as any, ctx.userId as any, accountId ?? ctx.accountId);
+    if (!document) return res.status(404).json({ error: "Document not found or access denied" });
+    res.json({ document });
+  });
+
+  app.delete("/v1/knowledge/documents/:id", requireAuth, async (_req, res) => {
+    const ctx = (_req as any).authContext;
+    const { accountId } = _req.query as { accountId?: string };
+    const deleted = await defaultKnowledge.deleteDocument(_req.params.id, ctx.userId as any, accountId ?? ctx.accountId);
+    if (!deleted) return res.status(404).json({ error: "Document not found or access denied" });
+    res.json({ deleted: true });
   });
 
   // ---------------------------------------------------------------------------
   // Phase 4: Analytics
   // ---------------------------------------------------------------------------
   app.post("/v1/analytics/metrics", requireAuth, (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
     const { id, name, formula, unit, currency, timezone, fiscalPeriod, source, owner } = req.body as {
       id?: string; name?: string; formula?: string; unit?: string; currency?: string;
       timezone?: string; fiscalPeriod?: string; source?: string; owner?: string;
@@ -372,6 +701,7 @@ export function createApp() {
     }
     defaultAnalytics.registerMetric({
       id: id as any,
+      userId: ctx.userId as any,
       name,
       formula,
       unit,
@@ -379,13 +709,13 @@ export function createApp() {
       timezone: timezone ?? "UTC",
       fiscalPeriod: fiscalPeriod ?? "calendar_month",
       source,
-      owner: (owner ?? session.userId) as any,
+      owner: (owner ?? ctx.userId) as any,
     });
     res.json({ registered: true, metric: { id, name, formula, unit, source } });
   });
 
   app.post("/v1/analytics/metrics/:id/value", requireAuth, (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
     const { value, asOf, dateRangeStart, dateRangeEnd, assumptions, isForecast } = req.body as {
       value?: number; asOf?: string; dateRangeStart?: string; dateRangeEnd?: string;
       assumptions?: string[]; isForecast?: boolean;
@@ -394,12 +724,13 @@ export function createApp() {
       return res.status(400).json({ error: "Missing value fields" });
     }
     defaultAnalytics.recordValue({
+      id: crypto.randomUUID(),
       metricId: req.params.id as any,
       value,
       asOf,
       dateRangeStart,
       dateRangeEnd,
-      source: `api:${session.userId}`,
+      source: `api:${ctx.userId}`,
       assumptions: assumptions ?? [],
       isForecast: isForecast ?? false,
     });
@@ -407,13 +738,13 @@ export function createApp() {
   });
 
   app.get("/v1/analytics/metrics", requireAuth, (req, res) => {
-    const session = (req as any).session;
-    const metrics = defaultAnalytics.listMetrics(session.userId as any);
+    const ctx = (req as any).authContext;
+    const metrics = defaultAnalytics.listMetrics(ctx.userId as any);
     res.json({ metrics });
   });
 
   app.get("/v1/analytics/query", requireAuth, (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
     const { metric, dateRangeStart, dateRangeEnd } = req.query as {
       metric?: string; dateRangeStart?: string; dateRangeEnd?: string;
     };
@@ -422,7 +753,7 @@ export function createApp() {
     }
     try {
       const values = defaultAnalytics.query({
-        userId: session.userId as any,
+        userId: ctx.userId as any,
         metric,
         dateRangeStart,
         dateRangeEnd,
@@ -435,11 +766,11 @@ export function createApp() {
   });
 
   app.post("/v1/analytics/report", requireAuth, (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
     const { title, metrics } = req.body as { title?: string; metrics?: any[] };
     if (!title || !metrics) return res.status(400).json({ error: "Missing title or metrics" });
     try {
-      const report = defaultAnalytics.buildReport({ userId: session.userId as any, title, metrics });
+      const report = defaultAnalytics.buildReport({ userId: ctx.userId as any, title, metrics });
       res.json({ report });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
@@ -461,12 +792,12 @@ export function createApp() {
   // Phase 5: Routines
   // ---------------------------------------------------------------------------
   app.post("/v1/routines", requireAuth, (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
     const input = req.body as any;
     if (!input.name) return res.status(400).json({ error: "Missing routine name" });
     try {
       const routine = defaultRoutines.createRoutine({
-        userId: session.userId as any,
+        userId: ctx.userId as any,
         name: input.name,
         description: input.description,
         steps: input.steps ?? [],
@@ -488,27 +819,27 @@ export function createApp() {
   });
 
   app.get("/v1/routines", requireAuth, (_req, res) => {
-    const session = (_req as any).session;
-    const routines = defaultRoutines.listRoutines(session.userId as any);
+    const ctx = (_req as any).authContext;
+    const routines = defaultRoutines.listRoutines(ctx.userId as any);
     res.json({ routines });
   });
 
   app.post("/v1/routines/:id/enable", requireAuth, (_req, res) => {
-    const session = (_req as any).session;
+    const ctx = (_req as any).authContext;
     const r = defaultRoutines.setEnabled(_req.params.id, true);
     if (!r) return res.status(404).json({ error: "Routine not found" });
     res.json({ routine: r });
   });
 
   app.post("/v1/routines/:id/disable", requireAuth, (_req, res) => {
-    const session = (_req as any).session;
+    const ctx = (_req as any).authContext;
     const r = defaultRoutines.setEnabled(_req.params.id, false);
     if (!r) return res.status(404).json({ error: "Routine not found" });
     res.json({ routine: r });
   });
 
   app.post("/v1/routines/:id/kill", requireAuth, (_req, res) => {
-    const session = (_req as any).session;
+    const ctx = (_req as any).authContext;
     try {
       const r = defaultRoutines.killRoutine(_req.params.id);
       if (!r) return res.status(404).json({ error: "Routine not found" });
@@ -519,9 +850,10 @@ export function createApp() {
   });
 
   app.post("/v1/routines/:id/execute", requireAuth, async (_req, res) => {
-    const session = (_req as any).session;
+    const ctx = (_req as any).authContext;
+    const { idempotencyKey } = _req.body as { idempotencyKey?: string };
     try {
-      const out = await defaultRoutines.executeRoutine(_req.params.id, session.id);
+      const out = await defaultRoutines.executeRoutine(_req.params.id, ctx.userId as any, { idempotencyKey });
       res.json(out);
     } catch (err: any) {
       res.status(400).json({ error: err.message });
@@ -537,7 +869,7 @@ export function createApp() {
   // Phase 5: Approvals
   // ---------------------------------------------------------------------------
   app.post("/v1/approvals", requireAuth, (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
     const { actionId, action, consequence, risk, idempotencyKey, expiresAt, context } = req.body as {
       actionId?: string; action?: string; consequence?: string; risk?: string;
       idempotencyKey?: string; expiresAt?: string; context?: any;
@@ -547,8 +879,8 @@ export function createApp() {
     }
     const request = defaultApprovals.create({
       actionId: actionId as any,
-      actor: session.id,
-      accountId: session.userId as any,
+      actor: ctx.session.id,
+      accountId: ctx.accountId,
       action,
       consequence: consequence ?? "",
       risk: risk ?? "write",
@@ -566,14 +898,14 @@ export function createApp() {
   });
 
   app.post("/v1/approvals/:actionId/decide", requireAuth, (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
     const { decision, reason } = req.body as { decision?: string; reason?: string };
     if (!decision) return res.status(400).json({ error: "Missing decision" });
     try {
       let result;
-      if (decision === "approved") result = defaultApprovals.approve(req.params.actionId, session.id, reason);
-      else if (decision === "rejected") result = defaultApprovals.reject(req.params.actionId, session.id, reason);
-      else if (decision === "escalated") result = defaultApprovals.escalate(req.params.actionId, session.id, reason);
+      if (decision === "approved") result = defaultApprovals.approve(req.params.actionId, ctx.session.id, reason);
+      else if (decision === "rejected") result = defaultApprovals.reject(req.params.actionId, ctx.session.id, reason);
+      else if (decision === "escalated") result = defaultApprovals.escalate(req.params.actionId, ctx.session.id, reason);
       else return res.status(400).json({ error: "Invalid decision" });
       res.json({ decision: result });
     } catch (err: any) {
@@ -585,14 +917,14 @@ export function createApp() {
   // Phase 5: Human handoff
   // ---------------------------------------------------------------------------
   app.post("/v1/handoff", requireAuth, (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
     const input = req.body as any;
     if (!input.goal || !input.reason) {
       return res.status(400).json({ error: "Missing goal or reason" });
     }
     try {
       const handoff = defaultHandoff.createHandoff({
-        userId: session.userId as any,
+        userId: ctx.userId as any,
         goal: input.goal,
         identityReferences: input.identityReferences,
         evidence: input.evidence,
@@ -608,8 +940,8 @@ export function createApp() {
   });
 
   app.get("/v1/handoff", requireAuth, (_req, res) => {
-    const session = (_req as any).session;
-    const handoffs = defaultHandoff.listHandoffs(session.userId as any);
+    const ctx = (_req as any).authContext;
+    const handoffs = defaultHandoff.listHandoffs(ctx.userId as any);
     res.json({ handoffs });
   });
 
@@ -620,7 +952,7 @@ export function createApp() {
   });
 
   app.post("/v1/handoff/ticket", requireAuth, (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
     const { handoffId, team, summary, priority } = req.body as {
       handoffId?: string; team?: string; summary?: string; priority?: string;
     };
@@ -630,7 +962,7 @@ export function createApp() {
     try {
       const ticket = defaultHandoff.createTicket({
         handoffId,
-        userId: session.userId as any,
+        userId: ctx.userId as any,
         team,
         summary,
         priority: (priority ?? "medium") as any,
@@ -642,8 +974,8 @@ export function createApp() {
   });
 
   app.get("/v1/handoff/tickets", requireAuth, (_req, res) => {
-    const session = (_req as any).session;
-    const tickets = defaultHandoff.listTickets(session.userId as any);
+    const ctx = (_req as any).authContext;
+    const tickets = defaultHandoff.listTickets(ctx.userId as any);
     res.json({ tickets });
   });
 
@@ -651,12 +983,12 @@ export function createApp() {
   // Phase 6: Vision / security checks
   // ---------------------------------------------------------------------------
   app.post("/v1/vision/snapshot", requireAuth, async (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
     const { deviceId, purpose } = req.body as { deviceId?: string; purpose?: string };
     if (!deviceId || !purpose) return res.status(400).json({ error: "Missing deviceId or purpose" });
     try {
       const snapshot = await defaultVision.captureSnapshot({
-        userId: session.userId as any,
+        userId: ctx.userId as any,
         deviceId: deviceId as any,
         purpose,
       });
@@ -667,7 +999,7 @@ export function createApp() {
   });
 
   app.post("/v1/vision/analyze", requireAuth, async (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
     const { snapshotId, remoteAuthorization } = req.body as {
       snapshotId?: string; remoteAuthorization?: boolean;
     };
@@ -675,7 +1007,7 @@ export function createApp() {
     try {
       const result = await defaultVision.analyzeImage({
         snapshotId,
-        userId: session.userId as any,
+        userId: ctx.userId as any,
         remoteAuthorization: remoteAuthorization ?? false,
       });
       res.json({ result });
@@ -685,12 +1017,12 @@ export function createApp() {
   });
 
   app.post("/v1/vision/security-check/start", requireAuth, (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
     const { deviceId, durationMinutes } = req.body as { deviceId?: string; durationMinutes?: number };
     if (!deviceId) return res.status(400).json({ error: "Missing deviceId" });
     try {
       const mode = defaultVision.startSecurityCheck({
-        userId: session.userId as any,
+        userId: ctx.userId as any,
         deviceId: deviceId as any,
         durationMinutes,
       });
@@ -707,13 +1039,13 @@ export function createApp() {
   });
 
   app.get("/v1/vision/security-checks", requireAuth, (_req, res) => {
-    const session = (_req as any).session;
-    const modes = defaultVision.listSecurityChecks(session.userId as any);
+    const ctx = (_req as any).authContext;
+    const modes = defaultVision.listSecurityChecks(ctx.userId as any);
     res.json({ modes });
   });
 
   app.post("/v1/vision/sensor", requireAuth, (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
     const { deviceId, sensorType, value, unit, thresholdBreach } = req.body as {
       deviceId?: string; sensorType?: string; value?: any; unit?: string; thresholdBreach?: boolean;
     };
@@ -741,12 +1073,12 @@ export function createApp() {
   // Phase 6: Connected environments
   // ---------------------------------------------------------------------------
   app.post("/v1/connected/devices", requireAuth, (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
     const { type, platform } = req.body as { type?: string; platform?: string };
     if (!type || !platform) return res.status(400).json({ error: "Missing type or platform" });
     try {
       const device = defaultConnected.registerDevice({
-        userId: session.userId as any,
+        userId: ctx.userId as any,
         type: type as any,
         platform: platform as any,
       });
@@ -757,13 +1089,13 @@ export function createApp() {
   });
 
   app.get("/v1/connected/devices", requireAuth, (_req, res) => {
-    const session = (_req as any).session;
-    const devices = defaultConnected.listDevices(session.userId as any);
+    const ctx = (_req as any).authContext;
+    const devices = defaultConnected.listDevices(ctx.userId as any);
     res.json({ devices });
   });
 
   app.post("/v1/connected/devices/:deviceId/command", requireAuth, async (req, res) => {
-    const session = (req as any).session;
+    const ctx = (req as any).authContext;
     const { command, parameters, risk } = req.body as {
       command?: string; parameters?: any; risk?: string;
     };
@@ -771,7 +1103,7 @@ export function createApp() {
     try {
       const result = await defaultConnected.commandDevice({
         deviceId: req.params.deviceId,
-        userId: session.userId as any,
+        userId: ctx.userId as any,
         command,
         parameters,
         risk: (risk ?? "reversible") as any,
@@ -783,15 +1115,15 @@ export function createApp() {
   });
 
   app.post("/v1/connected/devices/:deviceId/emergency-stop", requireAuth, (_req, res) => {
-    const session = (_req as any).session;
-    const device = defaultConnected.emergencyStop(_req.params.deviceId, session.userId as any);
+    const ctx = (_req as any).authContext;
+    const device = defaultConnected.emergencyStop(_req.params.deviceId, ctx.userId as any);
     if (!device) return res.status(404).json({ error: "Device not found" });
     res.json({ device, emergencyStop: true });
   });
 
   app.post("/v1/connected/devices/:deviceId/clear-emergency-stop", requireAuth, (_req, res) => {
-    const session = (_req as any).session;
-    const device = defaultConnected.clearEmergencyStop(_req.params.deviceId, session.userId as any);
+    const ctx = (_req as any).authContext;
+    const device = defaultConnected.clearEmergencyStop(_req.params.deviceId, ctx.userId as any);
     if (!device) return res.status(404).json({ error: "Device not found" });
     res.json({ device, emergencyStop: false });
   });

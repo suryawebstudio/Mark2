@@ -25,6 +25,9 @@ export type MemoryId = z.infer<typeof MemoryIdSchema>;
 export const IntegrationIdSchema = IdSchema.brand("IntegrationId");
 export type IntegrationId = z.infer<typeof IntegrationIdSchema>;
 
+export const AccountIdSchema = IdSchema.brand("AccountId");
+export type AccountId = z.infer<typeof AccountIdSchema>;
+
 export const ToolIdSchema = IdSchema.brand("ToolId");
 export type ToolId = z.infer<typeof ToolIdSchema>;
 
@@ -108,8 +111,8 @@ export const MessageSchema = z.object({
   conversationId: ConversationIdSchema,
   role: MessageRoleSchema,
   content: z.string(),
-  toolCalls: z.array(z.any()).optional(),
-  toolResult: z.any().optional(),
+  toolCalls: z.array(z.unknown()).optional(),
+  toolResult: z.unknown().optional(),
   sources: z.array(z.string()).optional(),
   createdAt: z.string().datetime(),
 });
@@ -118,6 +121,7 @@ export type Message = z.infer<typeof MessageSchema>;
 export const ConversationSchema = z.object({
   id: ConversationIdSchema,
   userId: UserIdSchema,
+  accountId: AccountIdSchema.optional(), // tenant boundary for isolation
   deviceId: DeviceIdSchema,
   title: z.string().optional(),
   createdAt: z.string().datetime(),
@@ -139,13 +143,14 @@ export type PlanStep = z.infer<typeof PlanStepSchema>;
 export const TaskSchema = z.object({
   id: TaskIdSchema,
   userId: UserIdSchema,
+  accountId: AccountIdSchema.optional(), // tenant boundary for isolation
   deviceId: DeviceIdSchema,
   conversationId: ConversationIdSchema.optional(),
   goal: z.string(),
   state: TaskStateSchema,
   plan: z.array(PlanStepSchema).optional(),
   currentStepIndex: z.number().int().nonnegative().optional(),
-  pendingConfirmation: z.any().optional(),
+  pendingConfirmation: z.unknown().optional(),
   error: z.string().optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
@@ -156,8 +161,8 @@ export const ToolSchema = z.object({
   id: ToolIdSchema,
   name: z.string(),
   description: z.string(),
-  inputSchema: z.any(),
-  outputSchema: z.any().optional(),
+  inputSchema: z.custom<z.ZodTypeAny>((val) => val !== null && typeof val === "object" && typeof (val as z.ZodTypeAny).parse === "function"),
+  outputSchema: z.custom<z.ZodTypeAny | undefined>((val) => val === undefined || (val !== null && typeof val === "object" && typeof (val as z.ZodTypeAny).parse === "function")).optional(),
   auth: z.string().default("none"),
   risk: ToolRiskSchema,
   platforms: z.array(PlatformSchema).default([PlatformSchema.enum["web"]]),
@@ -173,7 +178,7 @@ export const MemorySchema = z.object({
   id: MemoryIdSchema,
   userId: UserIdSchema,
   category: MemoryCategorySchema,
-  content: z.any(),
+  content: z.unknown(),
   source: z.string(),
   timestamp: z.string().datetime(),
   purpose: z.string(),
@@ -186,6 +191,7 @@ export type Memory = z.infer<typeof MemorySchema>;
 export const IntegrationSchema = z.object({
   id: IntegrationIdSchema,
   userId: UserIdSchema,
+  accountId: AccountIdSchema.optional(), // tenant boundary for isolation
   provider: z.string(),
   scopes: z.array(z.string()).default(["read_only"]),
   tokenScope: z.string().optional(),
@@ -206,20 +212,20 @@ export const CapabilitySchema = z.object({
   deviceId: DeviceIdSchema,
   capability: z.string(),
   available: z.boolean(),
-  detail: z.any().optional(),
+  detail: z.unknown().optional(),
 });
 export type Capability = z.infer<typeof CapabilitySchema>;
 
 export const AuditEventSchema = z.object({
   id: IdSchema,
   actor: z.string(),
-  accountId: UserIdSchema.optional(),
+  accountId: AccountIdSchema.optional(),
   resource: z.string(),
   action: z.string(),
   when: z.string().datetime(),
   policy: z.string().optional(),
   tool: z.string().optional(),
-  result: z.any().optional(),
+  result: z.unknown().optional(),
 });
 export type AuditEvent = z.infer<typeof AuditEventSchema>;
 
@@ -237,9 +243,9 @@ export type InterpretRequest = z.infer<typeof InterpretRequestSchema>;
 
 export const PolicyRequestSchema = z.object({
   actor: z.string(),
-  accountId: UserIdSchema.optional(),
+  accountId: AccountIdSchema.optional(),
   toolId: z.string(),
-  input: z.any(),
+  input: z.unknown(),
   risk: ToolRiskSchema,
   platform: PlatformSchema,
 });
@@ -278,7 +284,7 @@ export const RoutineSchema = z.object({
   id: IdSchema,
   userId: UserIdSchema,
   name: z.string(),
-  steps: z.array(z.any()),
+  steps: z.array(z.unknown()),
   dataSources: z.array(z.string()).default([]),
   devices: z.array(z.string()).default([]),
   accounts: z.array(z.string()).default([]),
@@ -336,3 +342,62 @@ export const Contracts = {
   CapabilityRegistryResponse: CapabilityRegistryResponseSchema,
   Routine: RoutineSchema,
 } as const;
+
+// ---------------------------------------------------------------------------
+// Branded ID parse helpers — validate UUIDs and return branded types
+// without `as any` casts (spec section 3: authoritative schemas).
+// ---------------------------------------------------------------------------
+
+function parseBrandedId(schema: z.ZodTypeAny, input: unknown): string {
+  return schema.parse(input);
+}
+
+/** Parse and validate a plain UUID string as a branded `Id`. */
+export function parseId(input: unknown): Id {
+  return parseBrandedId(IdSchema, input) as Id;
+}
+
+/** Parse and validate a plain UUID string as a branded `UserId`. */
+export function parseUserId(input: unknown): UserId {
+  return parseBrandedId(UserIdSchema, input) as UserId;
+}
+
+/** Parse and validate a plain UUID string as a branded `DeviceId`. */
+export function parseDeviceId(input: unknown): DeviceId {
+  return parseBrandedId(DeviceIdSchema, input) as DeviceId;
+}
+
+/** Parse and validate a plain UUID string as a branded `AccountId`. */
+export function parseAccountId(input: unknown): AccountId {
+  return parseBrandedId(AccountIdSchema, input) as AccountId;
+}
+
+/** Parse and validate a plain UUID string as a branded `TaskId`. */
+export function parseTaskId(input: unknown): TaskId {
+  return parseBrandedId(TaskIdSchema, input) as TaskId;
+}
+
+/** Parse and validate a plain UUID string as a branded `ActionId`. */
+export function parseActionId(input: unknown): ActionId {
+  return parseBrandedId(ActionIdSchema, input) as ActionId;
+}
+
+/** Parse and validate a plain UUID string as a branded `MemoryId`. */
+export function parseMemoryId(input: unknown): MemoryId {
+  return parseBrandedId(MemoryIdSchema, input) as MemoryId;
+}
+
+/** Parse and validate a plain UUID string as a branded `IntegrationId`. */
+export function parseIntegrationId(input: unknown): IntegrationId {
+  return parseBrandedId(IntegrationIdSchema, input) as IntegrationId;
+}
+
+/** Parse and validate a plain UUID string as a branded `ToolId`. */
+export function parseToolId(input: unknown): ToolId {
+  return parseBrandedId(ToolIdSchema, input) as ToolId;
+}
+
+/** Parse and validate a plain UUID string as a branded `ConversationId`. */
+export function parseConversationId(input: unknown): ConversationId {
+  return parseBrandedId(ConversationIdSchema, input) as ConversationId;
+}

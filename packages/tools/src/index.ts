@@ -1,13 +1,56 @@
 import { z } from "zod";
 import type {
   Tool,
+  ToolId,
   ToolRisk,
   ConfirmationRule,
   Platform,
-  TaskState,
+  AccountId,
 } from "../../schemas/src/index.ts";
-import type { DomainTool } from "../../domain/src/index.ts";
+import type { Database } from "../../database/src/index.ts";
+import {
+  parseUserId,
+} from "../../schemas/src/index.ts";
 import { defaultIntegrations } from "../../integrations/src/index.ts";
+
+// ---------------------------------------------------------------------------
+// Typed integration client interfaces (avoid `as any` casts).
+// Each integration only implements the methods relevant to its provider.
+// ---------------------------------------------------------------------------
+
+interface EmailClient {
+  sendEmail(input: unknown): Promise<unknown>;
+  draftEmail(input: unknown): Promise<unknown>;
+  getEmail(input: unknown): Promise<unknown>;
+}
+
+interface CalendarClient {
+  createEvent(input: unknown): Promise<unknown>;
+  cancelEvent(input: unknown): Promise<unknown>;
+}
+
+interface ContactsClient {
+  getContact(input: unknown): Promise<unknown>;
+}
+
+interface FilesClient {
+  createDraft(input: unknown): Promise<unknown>;
+  editFile(input: unknown): Promise<unknown>;
+  deleteFile(input: unknown): Promise<unknown>;
+}
+
+function asEmailClient(client: unknown): EmailClient {
+  return client as EmailClient;
+}
+function asCalendarClient(client: unknown): CalendarClient {
+  return client as CalendarClient;
+}
+function asContactsClient(client: unknown): ContactsClient {
+  return client as ContactsClient;
+}
+function asFilesClient(client: unknown): FilesClient {
+  return client as FilesClient;
+}
 
 // ---------------------------------------------------------------------------
 // Tool definition (typed contract per spec section 3.6)
@@ -31,13 +74,113 @@ export interface ToolDefinition {
 }
 
 // ---------------------------------------------------------------------------
-// Registry
+// Tool execution result with tenant isolation metadata
+// ---------------------------------------------------------------------------
+
+export interface ToolExecutionRecord {
+  id: string;
+  toolId: string;
+  userId: string;
+  accountId?: AccountId;
+  input: unknown;
+  output: unknown;
+  status: "ok" | "error";
+  error?: string;
+  createdAt: string;
+}
+
+// ---------------------------------------------------------------------------
+// Registry with dual-mode persistence
 // ---------------------------------------------------------------------------
 
 export class ToolRegistry {
   private tools = new Map<string, ToolDefinition>();
+  private executions: ToolExecutionRecord[] = [];
+  private readonly database: Database | undefined;
 
+  constructor(options: { database?: Database } = {}) {
+    this.database = options.database;
+  }
+
+  private get useDb(): boolean {
+    return this.database !== undefined;
+  }
+
+  // ------------------------------------------------------------------
+  // PostgreSQL persistence helpers
+  // ------------------------------------------------------------------
+
+  private async dbRecordExecution(r: ToolExecutionRecord): Promise<void> {
+    if (!this.database) return;
+    await this.database.query(
+      `INSERT INTO tool_executions (id, tool_id, user_id, account_id, input, output, status, error, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        r.id, r.toolId, r.userId, r.accountId ?? null,
+        JSON.stringify(r.input), r.output ? JSON.stringify(r.output) : null,
+        r.status, r.error ?? null, r.createdAt,
+      ],
+    );
+  }
+
+  private async dbListExecutions(toolId?: string, accountId?: AccountId): Promise<ToolExecutionRecord[]> {
+    if (!this.database) return [];
+    let sql = `SELECT id, tool_id AS "toolId", user_id AS "userId", account_id AS "accountId",
+                     input, output, status, error, created_at AS "createdAt"
+               FROM tool_executions`;
+    const params: unknown[] = [];
+    const conditions: string[] = [];
+    if (toolId) {
+      conditions.push(`tool_id = $${params.length + 1}`);
+      params.push(toolId);
+    }
+    if (accountId) {
+      conditions.push(`account_id = $${params.length + 1}`);
+      params.push(accountId);
+    }
+    if (conditions.length > 0) sql += ` WHERE ` + conditions.join(" AND ");
+    sql += ` ORDER BY created_at DESC LIMIT 10000`;
+    const rows = await this.database.query<ToolExecutionRecord & { input: unknown; output: unknown }>(sql, params);
+    return rows.map((r) => ({
+      id: r.id,
+      toolId: r.toolId,
+      userId: r.userId,
+      accountId: r.accountId,
+      input: typeof r.input === "string" ? JSON.parse(r.input) : r.input,
+      output: r.output ? (typeof r.output === "string" ? JSON.parse(r.output) : r.output) : undefined,
+      status: r.status,
+      error: r.error,
+      createdAt: r.createdAt,
+    }));
+  }
+
+  /** Register a tool after validating its definition. */
   register(def: ToolDefinition): void {
+    // Validate id is a non-empty string identifier.
+    if (typeof def.id !== "string" || def.id.length === 0) {
+      throw new Error("Tool id must be a non-empty string");
+    }
+
+    // Validate inputSchema is a Zod schema.
+    if (!def.inputSchema || typeof def.inputSchema.parse !== "function") {
+      throw new Error(`Tool ${def.id}: inputSchema must be a Zod schema`);
+    }
+
+    // Validate outputSchema (if present) is a Zod schema.
+    if (def.outputSchema !== undefined && typeof def.outputSchema.parse !== "function") {
+      throw new Error(`Tool ${def.id}: outputSchema must be a Zod schema`);
+    }
+
+    // Validate execute is a function.
+    if (typeof def.execute !== "function") {
+      throw new Error(`Tool ${def.id}: execute must be a function`);
+    }
+
+    // Reject duplicate IDs.
+    if (this.tools.has(def.id)) {
+      throw new Error(`Tool already registered: ${def.id}`);
+    }
+
     this.tools.set(def.id, def);
   }
 
@@ -51,7 +194,7 @@ export class ToolRegistry {
 
   toContract(def: ToolDefinition): Tool {
     return {
-      id: def.id as any,
+      id: def.id as ToolId,
       name: def.name,
       description: def.description,
       inputSchema: def.inputSchema,
@@ -67,10 +210,135 @@ export class ToolRegistry {
     };
   }
 
+  /** Execute a tool: validate input, run, validate output. */
   async execute(id: string, input: unknown): Promise<unknown> {
     const def = this.tools.get(id);
     if (!def) throw new Error(`Unknown tool: ${id}`);
-    return def.execute(input);
+
+    // Validate input against the tool's input schema.
+    const validatedInput = def.inputSchema.parse(input);
+
+    let result: unknown;
+    try {
+      result = await def.execute(validatedInput);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const record: ToolExecutionRecord = {
+        id: crypto.randomUUID(),
+        toolId: id,
+        userId: "",
+        accountId: undefined,
+        input: validatedInput,
+        output: undefined,
+        status: "error",
+        error: errMsg,
+        createdAt: new Date().toISOString(),
+      };
+      if (this.useDb) {
+        void this.dbRecordExecution(record);
+      } else {
+        this.executions.push(record);
+      }
+      throw new Error(`Tool ${id} execution failed: ${errMsg}`);
+    }
+
+    // Validate output against the tool's output schema (if declared).
+    if (def.outputSchema !== undefined) {
+      result = def.outputSchema.parse(result);
+    }
+
+    const record: ToolExecutionRecord = {
+      id: crypto.randomUUID(),
+      toolId: id,
+      userId: "",
+      accountId: undefined,
+      input: validatedInput,
+      output: result,
+      status: "ok",
+      createdAt: new Date().toISOString(),
+    };
+    if (this.useDb) {
+      void this.dbRecordExecution(record);
+    } else {
+      this.executions.push(record);
+    }
+    return result;
+  }
+
+  /** Execute a tool with tenant context (userId + accountId). */
+  async executeWithContext(
+    id: string,
+    input: unknown,
+    userId: string,
+    accountId?: AccountId,
+  ): Promise<unknown> {
+    const def = this.tools.get(id);
+    if (!def) throw new Error(`Unknown tool: ${id}`);
+
+    const validatedInput = def.inputSchema.parse(input);
+
+    let result: unknown;
+    try {
+      result = await def.execute(validatedInput);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const record: ToolExecutionRecord = {
+        id: crypto.randomUUID(),
+        toolId: id,
+        userId,
+        accountId,
+        input: validatedInput,
+        output: undefined,
+        status: "error",
+        error: errMsg,
+        createdAt: new Date().toISOString(),
+      };
+      if (this.useDb) {
+        void this.dbRecordExecution(record);
+      } else {
+        this.executions.push(record);
+      }
+      throw new Error(`Tool ${id} execution failed: ${errMsg}`);
+    }
+
+    if (def.outputSchema !== undefined) {
+      result = def.outputSchema.parse(result);
+    }
+
+    const record: ToolExecutionRecord = {
+      id: crypto.randomUUID(),
+      toolId: id,
+      userId,
+      accountId,
+      input: validatedInput,
+      output: result,
+      status: "ok",
+      createdAt: new Date().toISOString(),
+    };
+    if (this.useDb) {
+      void this.dbRecordExecution(record);
+    } else {
+      this.executions.push(record);
+    }
+    return result;
+  }
+
+  listExecutions(toolId?: string, accountId?: AccountId): ToolExecutionRecord[] {
+    if (this.useDb) {
+      return [];
+    }
+    return this.executions.filter((e) => {
+      if (toolId && e.toolId !== toolId) return false;
+      if (accountId && (!e.accountId || e.accountId !== accountId)) return false;
+      return true;
+    });
+  }
+
+  async listExecutionsAsync(toolId?: string, accountId?: AccountId): Promise<ToolExecutionRecord[]> {
+    if (this.useDb) {
+      return this.dbListExecutions(toolId, accountId);
+    }
+    return Promise.resolve(this.listExecutions(toolId, accountId));
   }
 }
 
@@ -207,6 +475,7 @@ export const draftEmailTool: ToolDefinition = {
 
 const IntegrationBaseInput = z.object({
   userId: z.string().min(1),
+  accountId: z.string().optional(),
   provider: z.string().min(1),
 });
 
@@ -234,10 +503,10 @@ export const sendEmailTool: ToolDefinition = {
   readOnly: false,
   async execute(input) {
     const { userId, provider, ...rest } = SendEmailInput.parse(input);
-    const client = defaultIntegrations.get(userId as any, provider);
+    const client = await defaultIntegrations.getAsync(parseUserId(userId), provider);
     if (!client) throw new Error(`${provider} integration not connected for user ${userId}`);
-    if (!(client as any).sendEmail) throw new Error(`${provider} integration does not support send_email`);
-    return (client as any).sendEmail(rest);
+    if (!("sendEmail" in client)) throw new Error(`${provider} integration does not support send_email`);
+    return asEmailClient(client).sendEmail(rest);
   },
 };
 
@@ -266,10 +535,10 @@ export const createEventTool: ToolDefinition = {
   readOnly: false,
   async execute(input) {
     const { userId, provider, ...rest } = CreateEventInput.parse(input);
-    const client = defaultIntegrations.get(userId as any, provider);
+    const client = await defaultIntegrations.getAsync(parseUserId(userId), provider);
     if (!client) throw new Error(`${provider} integration not connected for user ${userId}`);
-    if (!(client as any).createEvent) throw new Error(`${provider} integration does not support create_event`);
-    return (client as any).createEvent(rest);
+    if (!("createEvent" in client)) throw new Error(`${provider} integration does not support create_event`);
+    return asCalendarClient(client).createEvent(rest);
   },
 };
 
@@ -293,10 +562,10 @@ export const cancelEventTool: ToolDefinition = {
   readOnly: false,
   async execute(input) {
     const { userId, provider, eventId } = CancelEventInput.parse(input);
-    const client = defaultIntegrations.get(userId as any, provider);
+    const client = await defaultIntegrations.getAsync(parseUserId(userId), provider);
     if (!client) throw new Error(`${provider} integration not connected for user ${userId}`);
-    if (!(client as any).cancelEvent) throw new Error(`${provider} integration does not support cancel_event`);
-    return (client as any).cancelEvent(eventId);
+    if (!("cancelEvent" in client)) throw new Error(`${provider} integration does not support cancel_event`);
+    return asCalendarClient(client).cancelEvent(eventId);
   },
 };
 
@@ -310,7 +579,7 @@ export const getContactTool: ToolDefinition = {
   name: "Get contact",
   description: "Look up a contact through a connected contacts integration (read-only).",
   inputSchema: GetContactInput,
-  outputSchema: z.object({ query: z.string(), contacts: z.array(z.any()), count: z.number() }),
+  outputSchema: z.object({ query: z.string(), contacts: z.array(z.unknown()), count: z.number() }),
   auth: "oauth",
   risk: "read",
   platforms: ["web", "desktop", "mobile"],
@@ -321,10 +590,10 @@ export const getContactTool: ToolDefinition = {
   readOnly: true,
   async execute(input) {
     const { userId, provider, ...rest } = GetContactInput.parse(input);
-    const client = defaultIntegrations.get(userId as any, provider);
+    const client = await defaultIntegrations.getAsync(parseUserId(userId), provider);
     if (!client) throw new Error(`${provider} integration not connected for user ${userId}`);
-    if (!(client as any).getContact) throw new Error(`${provider} integration does not support get_contact`);
-    return (client as any).getContact(rest);
+    if (!("getContact" in client)) throw new Error(`${provider} integration does not support get_contact`);
+    return asContactsClient(client).getContact(rest);
   },
 };
 
@@ -349,10 +618,10 @@ export const createDraftFileTool: ToolDefinition = {
   readOnly: false,
   async execute(input) {
     const { userId, provider, ...rest } = CreateDraftFileInput.parse(input);
-    const client = defaultIntegrations.get(userId as any, provider);
+    const client = await defaultIntegrations.getAsync(parseUserId(userId), provider);
     if (!client) throw new Error(`${provider} integration not connected for user ${userId}`);
-    if (!(client as any).createDraft) throw new Error(`${provider} integration does not support create_draft`);
-    return (client as any).createDraft(rest);
+    if (!("createDraft" in client)) throw new Error(`${provider} integration does not support create_draft`);
+    return asFilesClient(client).createDraft(rest);
   },
 };
 
@@ -377,10 +646,10 @@ export const editFileTool: ToolDefinition = {
   readOnly: false,
   async execute(input) {
     const { userId, provider, ...rest } = EditFileInput.parse(input);
-    const client = defaultIntegrations.get(userId as any, provider);
+    const client = await defaultIntegrations.getAsync(parseUserId(userId), provider);
     if (!client) throw new Error(`${provider} integration not connected for user ${userId}`);
-    if (!(client as any).editFile) throw new Error(`${provider} integration does not support edit_file`);
-    return (client as any).editFile(rest);
+    if (!("editFile" in client)) throw new Error(`${provider} integration does not support edit_file`);
+    return asFilesClient(client).editFile(rest);
   },
 };
 
@@ -404,10 +673,10 @@ export const deleteFileTool: ToolDefinition = {
   readOnly: false,
   async execute(input) {
     const { userId, provider, ...rest } = DeleteFileInput.parse(input);
-    const client = defaultIntegrations.get(userId as any, provider);
+    const client = await defaultIntegrations.getAsync(parseUserId(userId), provider);
     if (!client) throw new Error(`${provider} integration not connected for user ${userId}`);
-    if (!(client as any).deleteFile) throw new Error(`${provider} integration does not support delete_file`);
-    return (client as any).deleteFile(rest);
+    if (!("deleteFile" in client)) throw new Error(`${provider} integration does not support delete_file`);
+    return asFilesClient(client).deleteFile(rest);
   },
 };
 
@@ -427,4 +696,3 @@ defaultRegistry.register(getContactTool);
 defaultRegistry.register(createDraftFileTool);
 defaultRegistry.register(editFileTool);
 defaultRegistry.register(deleteFileTool);
-

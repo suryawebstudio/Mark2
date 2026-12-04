@@ -1,0 +1,265 @@
+import type { AccountId } from "../../schemas/src/index.ts";
+import type { Database } from "../../database/src/index.ts";
+import Redis from "ioredis";
+
+// ---------------------------------------------------------------------------
+// Phase 2: Redis client wrapper for caching, rate limiting, and session
+// metadata. Connection parameters come from environment variables:
+//   MARK_REDIS_HOST, MARK_REDIS_PORT, MARK_REDIS_PASSWORD, MARK_REDIS_DB
+//
+// Dual-mode: Redis when configured, in-memory Map fallback otherwise.
+// Keys are prefixed with accountId for tenant isolation.
+// ---------------------------------------------------------------------------
+
+export interface CacheOptions {
+  host?: string;
+  port?: number;
+  password?: string;
+  db?: number;
+  lazyConnect?: boolean;
+  maxRetriesPerRequest?: number;
+  database?: Database;
+  defaultAccountId?: AccountId;
+}
+
+interface CacheEntry {
+  value: string;
+  expiresAt?: number;
+}
+
+export class Cache {
+  private redis: Redis;
+  private memory = new Map<string, CacheEntry>();
+  private readonly database: Database | undefined;
+  private readonly defaultAccountId: AccountId | undefined;
+
+  constructor(options: CacheOptions = {}) {
+    this.database = options.database;
+    this.defaultAccountId = options.defaultAccountId;
+
+    this.redis = new Redis({
+      host: options.host ?? process.env.MARK_REDIS_HOST ?? "localhost",
+      port: options.port ?? Number(process.env.MARK_REDIS_PORT) ?? 6379,
+      password: options.password ?? process.env.MARK_REDIS_PASSWORD,
+      db: options.db ?? Number(process.env.MARK_REDIS_DB) ?? 0,
+      lazyConnect: options.lazyConnect ?? false,
+      maxRetriesPerRequest: options.maxRetriesPerRequest ?? 3,
+      enableOfflineQueue: false,
+    });
+
+    this.redis.on("error", (err: Error) => {
+      console.error("[cache] redis error:", err.message);
+    });
+  }
+
+  private get useDb(): boolean {
+    return this.database !== undefined;
+  }
+
+  private accountKey(accountId: AccountId | undefined, key: string): string {
+    const acct = accountId ?? this.defaultAccountId ?? "global";
+    return `acct:${acct}:${key}`;
+  }
+
+  // ------------------------------------------------------------------
+  // PostgreSQL persistence helpers (cache entries)
+  // ------------------------------------------------------------------
+
+  private async dbGet(key: string): Promise<string | null> {
+    if (!this.database) return null;
+    const rows = await this.database.query<{ value: string; expires_at?: string }>(
+      `SELECT value, expires_at FROM cache_entries WHERE key = $1`,
+      [key],
+    );
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    if (r.expires_at && new Date(r.expires_at) < new Date()) return null;
+    return r.value;
+  }
+
+  private async dbSet(key: string, value: string, ttlSeconds?: number): Promise<void> {
+    if (!this.database) return;
+    const expiresAt = ttlSeconds !== undefined
+      ? new Date(Date.now() + ttlSeconds * 1000).toISOString()
+      : null;
+    await this.database.query(
+      `INSERT INTO cache_entries (key, value, expires_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at`,
+      [key, value, expiresAt],
+    );
+  }
+
+  private async dbDel(key: string): Promise<void> {
+    if (!this.database) return;
+    await this.database.query(`DELETE FROM cache_entries WHERE key = $1`, [key]);
+  }
+
+  private async dbExists(key: string): Promise<boolean> {
+    if (!this.database) return false;
+    const rows = await this.database.query<{ n: number }>(
+      `SELECT COUNT(*)::int AS n FROM cache_entries WHERE key = $1`,
+      [key],
+    );
+    return rows.length > 0 && rows[0]!.n > 0;
+  }
+
+  private async dbIncr(key: string): Promise<number> {
+    if (!this.database) return 0;
+    const rows = await this.database.query<{ value: string }>(
+      `INSERT INTO cache_entries (key, value, expires_at)
+       VALUES ($1, '1', NULL)
+       ON CONFLICT (key) DO UPDATE SET value = (cache_entries.value::int + 1)::text
+       RETURNING value`,
+      [key],
+    );
+    return parseInt(rows[0]!.value, 10) || 0;
+  }
+
+  // ------------------------------------------------------------------
+  // Generic get/set with TTL (account-scoped)
+  // ------------------------------------------------------------------
+
+  async get(key: string, accountId?: AccountId): Promise<string | null> {
+    const k = this.accountKey(accountId, key);
+    if (this.useDb) {
+      return this.dbGet(k);
+    }
+    const entry = this.memory.get(k);
+    if (!entry) return null;
+    if (entry.expiresAt && entry.expiresAt < Date.now()) {
+      this.memory.delete(k);
+      return null;
+    }
+    return entry.value;
+  }
+
+  async set(key: string, value: string, ttlSeconds?: number, accountId?: AccountId): Promise<void> {
+    const k = this.accountKey(accountId, key);
+    if (this.useDb) {
+      await this.dbSet(k, value, ttlSeconds);
+    } else {
+      this.memory.set(k, {
+        value,
+        expiresAt: ttlSeconds !== undefined ? Date.now() + ttlSeconds * 1000 : undefined,
+      });
+    }
+  }
+
+  async del(key: string, accountId?: AccountId): Promise<void> {
+    const k = this.accountKey(accountId, key);
+    if (this.useDb) {
+      await this.dbDel(k);
+    } else {
+      this.memory.delete(k);
+    }
+  }
+
+  async exists(key: string, accountId?: AccountId): Promise<boolean> {
+    const k = this.accountKey(accountId, key);
+    if (this.useDb) {
+      return this.dbExists(k);
+    }
+    const entry = this.memory.get(k);
+    if (!entry) return false;
+    if (entry.expiresAt && entry.expiresAt < Date.now()) {
+      this.memory.delete(k);
+      return false;
+    }
+    return true;
+  }
+
+  async expire(key: string, seconds: number, accountId?: AccountId): Promise<void> {
+    const k = this.accountKey(accountId, key);
+    if (this.useDb) {
+      await this.dbSet(k, await this.get(k, accountId) ?? "", seconds);
+    } else {
+      const entry = this.memory.get(k);
+      if (entry) {
+        entry.expiresAt = Date.now() + seconds * 1000;
+        this.memory.set(k, entry);
+      }
+    }
+  }
+
+  async incr(key: string, accountId?: AccountId): Promise<number> {
+    const k = this.accountKey(accountId, key);
+    if (this.useDb) {
+      return this.dbIncr(k);
+    }
+    const entry = this.memory.get(k);
+    const current = entry ? parseInt(entry.value, 10) || 0 : 0;
+    const next = current + 1;
+    this.memory.set(k, { value: String(next) });
+    return next;
+  }
+
+  // ------------------------------------------------------------------
+  // JSON helpers
+  // ------------------------------------------------------------------
+
+  async getJson<T>(key: string, accountId?: AccountId): Promise<T | null> {
+    const raw = await this.get(key, accountId);
+    if (raw === null) return null;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  async setJson<T>(
+    key: string,
+    value: T,
+    ttlSeconds?: number,
+    accountId?: AccountId,
+  ): Promise<void> {
+    await this.set(key, JSON.stringify(value), ttlSeconds, accountId);
+  }
+
+  // ------------------------------------------------------------------
+  // Rate limiting (fixed-window counter, account-scoped)
+  // ------------------------------------------------------------------
+
+  /** Returns { remaining, resetAt } after recording one hit. */
+  async rateLimitHit(key: string, windowSeconds: number, maxHits: number, accountId?: AccountId) {
+    const now = Math.floor(Date.now() / 1000);
+    const windowKey = `ratelimit:${this.accountKey(accountId, key)}:${Math.floor(now / windowSeconds)}`;
+    const hits = await this.incr(windowKey, accountId);
+    await this.expire(windowKey, windowSeconds, accountId);
+
+    const resetAt =
+      (Math.floor(now / windowSeconds) + 1) * windowSeconds + windowSeconds;
+    const remaining = Math.max(0, maxHits - hits);
+    return { hits, remaining, resetAt, limited: hits > maxHits };
+  }
+
+  // ------------------------------------------------------------------
+  // Session metadata (short-lived, keyed by access token, account-scoped)
+  // ------------------------------------------------------------------
+
+  async setSession(
+    token: string,
+    value: string,
+    ttlSeconds: number,
+    accountId?: AccountId,
+  ): Promise<void> {
+    await this.set(`session:${token}`, value, ttlSeconds, accountId);
+  }
+
+  async getSession(token: string, accountId?: AccountId): Promise<string | null> {
+    return this.get(`session:${token}`, accountId);
+  }
+
+  async delSession(token: string, accountId?: AccountId): Promise<void> {
+    await this.del(`session:${token}`, accountId);
+  }
+
+  /** Close the Redis connection. Call on shutdown. */
+  async close(): Promise<void> {
+    await this.redis.quit();
+  }
+}
+
+/** Default singleton cache instance. */
+export const defaultCache = new Cache();

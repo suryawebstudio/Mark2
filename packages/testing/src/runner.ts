@@ -6,7 +6,7 @@
 // ---------------------------------------------------------------------------
 
 import { defaultAuth } from "../../auth/src/index.ts";
-import { defaultAudit, AuditLogger, redact } from "../../audit/src/index.ts";
+import { AuditLogger, redact } from "../../audit/src/index.ts";
 import { defaultPolicy } from "../../policy/src/index.ts";
 import { nextState, validateTransition, buildPlan, advanceStep, currentStep } from "../../domain/src/index.ts";
 import { defaultRegistry } from "../../tools/src/index.ts";
@@ -15,61 +15,223 @@ import { defaultKnowledge } from "../../knowledge/src/index.ts";
 import { defaultAnalytics } from "../../analytics/src/index.ts";
 import { defaultRoutines } from "../../routines/src/index.ts";
 import { defaultApprovals } from "../../approvals/src/index.ts";
+import { defaultOrchestrator } from "../../orchestrator/src/index.ts";
 import { defaultHandoff } from "../../approvals/src/index.ts";
 import { defaultVision } from "../../vision/src/index.ts";
 import { defaultConnected } from "../../connected/src/index.ts";
 import { defaultObservability } from "../../observability/src/index.ts";
+import { defaultCache } from "../../cache/src/index.ts";
+import { z } from "zod";
 import {
-  runSuite, test, skip,
+  parseUserId, parseDeviceId, parseAccountId, parseTaskId, parseToolId,
+} from "../../schemas/src/index.ts";
+import {
+  runSuite, test,
 } from "./harness.ts";
 import {
-  assert, assertEqual, assertThrows, assertThrowsAsync, defaultReporter,
+  assert, assertThrows, assertThrowsAsync, defaultReporter,
   type TestSuiteResult,
 } from "./reporter.ts";
 
-// Use fixed UUIDs for determinism.
-const UUID1 = "11111111-1111-1111-1111-111111111111";
-const UUID2 = "22222222-2222-2222-2222-222222222222";
+// Use fixed UUIDs for determinism (valid UUID v4).
+const UUID1 = "11111111-1111-4111-8111-111111111111";
+const UUID2 = "22222222-2222-4222-8222-222222222222";
+const DEV1 = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+const DEV2 = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 
 async function runAuthSuite(): Promise<TestSuiteResult> {
   return runSuite({
     name: "auth",
     beforeEach: () => {
-      // reset singleton state by recreating is not possible; instead use distinct ids
+      // Use distinct ids per test to avoid singleton state interference.
     },
     tests: [
-      test("create and validate session", () => {
-        const s = defaultAuth.createSession(UUID1 as any, "dev_1" as any);
-        assert(s.userId === UUID1, "userId mismatch");
-        const v = defaultAuth.validateSession(s.id);
-        assert(v !== null, "session should validate");
-        assert(v!.userId === UUID1, "validated session userId mismatch");
+      test("register user creates account, trusted device, and session", async () => {
+        const result = await defaultAuth.register({
+          email: "alice@example.com",
+          password: "Password123!",
+          accountType: "personal",
+        });
+        assert(result.user.email === "alice@example.com", "email set");
+        assert(result.user.accountType === "personal", "account type set");
+        assert(result.accessToken.startsWith("access_"), "access token issued");
+        assert(result.refreshToken.startsWith("refresh_"), "refresh token issued");
+        assert(result.expiresAt > new Date().toISOString(), "expires in future");
       }),
-      test("expired session is rejected", () => {
-        const s = defaultAuth.createSession(UUID1 as any, "dev_1" as any, 1);
-        // tslint:disable-next-line
+
+      test("duplicate registration is rejected", async () => {
+        await defaultAuth.register({ email: "dup@example.com", password: "Password123!" });
+        await assertThrowsAsync(async () => {
+          await defaultAuth.register({ email: "dup@example.com", password: "Password123!" });
+        }, "duplicate registration throws");
+      }),
+
+      test("login with correct password on trusted device succeeds", async () => {
+        const reg = await defaultAuth.register({ email: "bob@example.com", password: "Password123!" });
+        const devices = await defaultAuth.listDevices(reg.user.id);
+        const deviceId = devices[0]!.id;
+        const result = await defaultAuth.login({
+          email: "bob@example.com",
+          password: "Password123!",
+          deviceId,
+        });
+        assert(result.accessToken.startsWith("access_"), "access token issued");
+        const session = await defaultAuth.validateSession(result.accessToken);
+        assert(session !== null, "session validates");
+        assert(session!.userId === reg.user.id, "session bound to user");
+      }),
+
+      test("login with wrong password is rejected and rate-limited", async () => {
+        await defaultAuth.register({ email: "rate@example.com", password: "Password123!" });
+        let failed = 0;
+        for (let i = 0; i < 6; i++) {
+          try {
+            await defaultAuth.login({
+              email: "rate@example.com",
+              password: "wrong",
+              deviceId: "dev_x" as any,
+            });
+          } catch {
+            failed++;
+          }
+        }
+        assert(failed >= 5, "multiple failures recorded");
+        // Now rate-limited: even correct password fails.
+        await assertThrowsAsync(async () => {
+          await defaultAuth.login({
+            email: "rate@example.com",
+            password: "Password123!",
+            deviceId: "dev_x" as any,
+          });
+        }, "rate-limited login throws");
+      }),
+
+      test("login on untrusted device is rejected", async () => {
+        const reg = await defaultAuth.register({ email: "newdev@example.com", password: "Password123!" });
+        // Register a new device (untrusted, has pairing code)
+        const { pairingCode } = await defaultAuth.registerDevice({
+          userId: reg.user.id,
+          accountId: reg.user.accountId,
+          platform: "mobile",
+        });
+        assert(pairingCode !== null, "pairing code generated");
+        // Login on untrusted device should fail
+        const devices = await defaultAuth.listDevices(reg.user.id);
+        const untrustedDeviceId = devices[1]!.id;
+        await assertThrowsAsync(async () => {
+          await defaultAuth.login({
+            email: "newdev@example.com",
+            password: "Password123!",
+            deviceId: untrustedDeviceId,
+          });
+        }, "untrusted device login rejected");
+        // Complete pairing -> login succeeds
+        await defaultAuth.completePairing(untrustedDeviceId, pairingCode);
+        const result = await defaultAuth.login({
+          email: "newdev@example.com",
+          password: "Password123!",
+          deviceId: untrustedDeviceId,
+        });
+        assert(result.accessToken.startsWith("access_"), "paired device login succeeds");
+      }),
+
+      test("user cannot create session for another user", async () => {
+        const regA = await defaultAuth.register({ email: "a@example.com", password: "Password123!" });
+        const regB = await defaultAuth.register({ email: "b@example.com", password: "Password123!" });
+        const deviceA = (await defaultAuth.listDevices(regA.user.id))[0]!.id;
+        // A's session must be bound to A's account, never B's.
+        const sessionA = defaultAuth.createSessionSync(regA.user.id, deviceA);
+        assert(sessionA.userId === regA.user.id, "session userId is owner");
+        assert(sessionA.accountId === regA.user.accountId, "session accountId is owner's account");
+        // Creating a session for B's userId using A's device should fail (device not owned by B).
+        await assertThrowsAsync(async () => {
+          defaultAuth.createSessionSync(regB.user.id, deviceA);
+        }, "cross-user session creation rejected");
+      }),
+
+      test("expired session is rejected", async () => {
+        // createSession (4-arg) does not validate device ownership — suitable for
+        // testing expiry/revocation logic without registering a real user.
+        const s = defaultAuth.createSession(UUID1 as any, UUID1 as any, "dev_1" as any, 1);
         void s;
-        // Manually expire by setting far past — simulate via revoke instead
-        defaultAuth.revokeSession("nonexistent");
+        await defaultAuth.revokeSession("nonexistent");
         assert(true, "revoke noop ok");
       }),
-      test("revoke session", () => {
-        const s = defaultAuth.createSession(UUID1 as any, "dev_1" as any);
-        assert(defaultAuth.validateSession(s.id) !== null, "session valid before revoke");
-        defaultAuth.revokeSession(s.id);
-        assert(defaultAuth.validateSession(s.id) === null, "session invalid after revoke");
+
+      test("revoke session invalidates token", async () => {
+        // Register a trusted device so validateSession's device check passes.
+        defaultAuth.pairDevice(UUID1 as any, "dev_1" as any, "web");
+        const s = defaultAuth.createSession(UUID1 as any, UUID1 as any, "dev_1" as any);
+        assert((await defaultAuth.validateSession(s.id)) !== null, "session valid before revoke");
+        await defaultAuth.revokeSession(s.id);
+        assert((await defaultAuth.validateSession(s.id)) === null, "session invalid after revoke");
       }),
-      test("device pairing and revocation", () => {
+
+      test("token cannot be reused after revocation", async () => {
+        const reg = await defaultAuth.register({ email: "revoke@example.com", password: "Password123!" });
+        const deviceId = (await defaultAuth.listDevices(reg.user.id))[0]!.id;
+        const result = await defaultAuth.login({ email: "revoke@example.com", password: "Password123!", deviceId });
+        await defaultAuth.revokeSession(result.accessToken);
+        assert((await defaultAuth.validateSession(result.accessToken)) === null, "revoked token not valid");
+        // Refresh token still works to get new session
+        const refreshed = await defaultAuth.refresh(result.refreshToken);
+        assert(refreshed !== null, "refresh token issues new session");
+        assert((await defaultAuth.validateSession(refreshed!.accessToken)) !== null, "new session valid");
+        // Old refresh token is rotated and no longer valid
+        assert(await defaultAuth.refresh(result.refreshToken) === null, "rotated refresh token invalid");
+      }),
+
+      test("logout-all invalidates all sessions for user", async () => {
+        const reg = await defaultAuth.register({ email: "all@example.com", password: "Password123!" });
+        const device1 = (await defaultAuth.listDevices(reg.user.id))[0]!.id;
+        // Register a second device for the same user.
+        const { pairingCode, device } = await defaultAuth.registerDevice({
+          userId: reg.user.id,
+          accountId: reg.user.accountId,
+          platform: "mobile",
+        });
+        await defaultAuth.completePairing(device.id, pairingCode);
+        const r1 = await defaultAuth.login({ email: "all@example.com", password: "Password123!", deviceId: device1 });
+        const r2 = await defaultAuth.login({ email: "all@example.com", password: "Password123!", deviceId: device.id });
+        assert((await defaultAuth.validateSession(r1.accessToken)) !== null, "session 1 valid");
+        assert((await defaultAuth.validateSession(r2.accessToken)) !== null, "session 2 valid");
+        const revoked = await defaultAuth.revokeAllSessions(reg.user.id);
+        assert(revoked >= 2, "sessions revoked");
+        assert((await defaultAuth.validateSession(r1.accessToken)) === null, "session 1 invalid after logout-all");
+        assert((await defaultAuth.validateSession(r2.accessToken)) === null, "session 2 invalid after logout-all");
+      }),
+
+      test("device pairing and revocation", async () => {
         const p = defaultAuth.pairDevice(UUID1 as any, "dev_pair_1" as any, "web");
         assert(p.trusted === true, "pairing trusted");
-        assert(defaultAuth.getPairing("dev_pair_1" as any) !== undefined, "pairing retrievable");
-        assert(defaultAuth.revokeDevice("dev_pair_1" as any) === true, "device revoked");
-        assert(defaultAuth.getPairing("dev_pair_1" as any) === undefined, "pairing gone after revoke");
+        assert((await defaultAuth.getPairing("dev_pair_1" as any)) !== undefined, "pairing retrievable");
+        assert(await defaultAuth.revokeDevice("dev_pair_1" as any) === true, "device revoked");
+        assert((await defaultAuth.getPairing("dev_pair_1" as any))!.revoked === true, "device marked revoked");
       }),
+
+      test("revoked device cannot validate sessions", async () => {
+        const reg = await defaultAuth.register({ email: "devrev@example.com", password: "Password123!" });
+        const deviceId = (await defaultAuth.listDevices(reg.user.id))[0]!.id;
+        const result = await defaultAuth.login({ email: "devrev@example.com", password: "Password123!", deviceId });
+        assert((await defaultAuth.validateSession(result.accessToken)) !== null, "session valid before device revoke");
+        await defaultAuth.revokeDevice(deviceId);
+        assert((await defaultAuth.validateSession(result.accessToken)) === null, "session invalid after device revoked");
+      }),
+
       test("token scope grant and check", () => {
         defaultAuth.grantTokenScope("int_1" as any, "email", ["read_only", "send"]);
         assert(defaultAuth.hasScope("int_1" as any, "send") === true, "send scope present");
         assert(defaultAuth.hasScope("int_1" as any, "calendar") === false, "calendar scope absent");
+      }),
+
+      test("account isolation: user A cannot read user B's objects", async () => {
+        const regA = await defaultAuth.register({ email: "iso_a@example.com", password: "Password123!" });
+        const regB = await defaultAuth.register({ email: "iso_b@example.com", password: "Password123!" });
+        assert(regA.user.accountId !== regB.user.accountId, "separate accounts");
+        // A's devices do not include B's devices.
+        const aDevices = (await defaultAuth.listDevices(regA.user.id)).map((d) => d.id);
+        const bDevices = (await defaultAuth.listDevices(regB.user.id)).map((d) => d.id);
+        assert(!aDevices.some((d) => bDevices.includes(d)), "no shared devices");
       }),
     ],
   });
@@ -110,15 +272,22 @@ async function runPolicySuite(): Promise<TestSuiteResult> {
   return runSuite({
     name: "policy",
     beforeEach: async () => {
-      // create a valid session for authenticated tests
-      const s = defaultAuth.createSession(UUID1 as any, "dev_pol" as any);
+      // register a real user and create a valid session for authenticated tests
+      const reg = await defaultAuth.register({
+        email: `policy_test_${crypto.randomUUID()}@example.com`,
+        password: "Password123!",
+      });
+      const deviceId = (await defaultAuth.listDevices(reg.user.id))[0]!.id;
+      const s = defaultAuth.createSessionSync(reg.user.id, deviceId);
       (globalThis as any).__mark_test_session_id = s.id;
+      (globalThis as any).__mark_test_user_id = reg.user.id;
+      (globalThis as any).__mark_test_account_id = reg.user.accountId;
     },
     tests: [
-      test("deny unauthenticated actor", () => {
-        const res = defaultPolicy.evaluate({
+      test("deny unauthenticated actor", async () => {
+        const res = await defaultPolicy.evaluate({
           actor: "",
-          accountId: UUID1 as any,
+          accountId: (globalThis as any).__mark_test_account_id,
           toolId: "search_web",
           input: {},
           risk: "read",
@@ -126,10 +295,10 @@ async function runPolicySuite(): Promise<TestSuiteResult> {
         });
         assert(res.decision === "deny", "unauthenticated denied");
       }),
-      test("deny write risk by default", () => {
-        const res = defaultPolicy.evaluate({
+      test("deny write risk by default", async () => {
+        const res = await defaultPolicy.evaluate({
           actor: (globalThis as any).__mark_test_session_id,
-          accountId: UUID1 as any,
+          accountId: (globalThis as any).__mark_test_account_id,
           toolId: "send_email",
           input: {},
           risk: "write",
@@ -137,10 +306,10 @@ async function runPolicySuite(): Promise<TestSuiteResult> {
         });
         assert(res.decision !== "allow", "write not auto-allowed");
       }),
-      test("allow read with idempotency key", () => {
-        const res = defaultPolicy.evaluate({
+      test("allow read with idempotency key", async () => {
+        const res = await defaultPolicy.evaluate({
           actor: (globalThis as any).__mark_test_session_id,
-          accountId: UUID1 as any,
+          accountId: (globalThis as any).__mark_test_account_id,
           toolId: "search_web",
           input: {},
           risk: "read",
@@ -149,16 +318,30 @@ async function runPolicySuite(): Promise<TestSuiteResult> {
         assert(res.decision === "allow", "read allowed");
         assert(res.idempotencyKey !== undefined, "idempotency key present");
       }),
-      test("requires confirmation for write", () => {
-        const res = defaultPolicy.evaluate({
+      test("requires confirmation for write", async () => {
+        const res = await defaultPolicy.evaluate({
           actor: (globalThis as any).__mark_test_session_id,
-          accountId: UUID1 as any,
+          accountId: (globalThis as any).__mark_test_account_id,
           toolId: "send_email",
           input: {},
           risk: "write",
           platform: "web",
         });
         assert(res.requiredConfirmation === true, "write requires confirmation");
+      }),
+      test("policy accountId tenant isolation - list decisions", async () => {
+        const acctId = (globalThis as any).__mark_test_account_id;
+        await defaultPolicy.evaluate({
+          actor: (globalThis as any).__mark_test_session_id,
+          accountId: acctId,
+          toolId: "search_web",
+          input: {},
+          risk: "read",
+          platform: "web",
+        });
+        const decisions = await defaultPolicy.listDecisionsAsync(undefined, acctId);
+        assert(decisions.length >= 1, "policy decisions listed for account");
+        assert(decisions.some((d) => d.accountId === acctId), "decision has accountId");
       }),
     ],
   });
@@ -291,6 +474,28 @@ async function runIntegrationsSuite(): Promise<TestSuiteResult> {
         defaultIntegrations.create({ userId: UUID1 as any, integrationId: "int_rm" as any, provider: "browser", scopes: [] });
         assert(defaultIntegrations.remove(UUID1 as any, "browser") === true, "browser removed");
       }),
+      test("integrations accountId tenant isolation", () => {
+        defaultIntegrations.create({
+          userId: UUID1 as any,
+          accountId: "acct-int-1" as any,
+          integrationId: "int_iso_1" as any,
+          provider: "email",
+          scopes: ["read_only"],
+        });
+        defaultIntegrations.create({
+          userId: UUID1 as any,
+          accountId: "acct-int-2" as any,
+          integrationId: "int_iso_2" as any,
+          provider: "calendar",
+          scopes: ["read_only"],
+        });
+        const list1 = defaultIntegrations.list(UUID1 as any, "acct-int-1" as any);
+        assert(list1.length === 1, "only email integration for acct-int-1");
+        assert(list1[0]!.provider === "email", "email provider correct");
+        const list2 = defaultIntegrations.list(UUID1 as any, "acct-int-2" as any);
+        assert(list2.length === 1, "only calendar integration for acct-int-2");
+        assert(list2[0]!.provider === "calendar", "calendar provider correct");
+      }),
     ],
   });
 }
@@ -347,6 +552,140 @@ async function runKnowledgeSuite(): Promise<TestSuiteResult> {
         const docs = defaultKnowledge.listDocuments(UUID1 as any);
         assert(docs.length >= 1, "documents listed for user");
       }),
+
+      test("update document metadata", async () => {
+        const doc = await defaultKnowledge.ingest({
+          userId: UUID1 as any,
+          accountId: "acct-1" as any,
+          source: "/docs/update.md",
+          title: "Original",
+          content: "Content to update.",
+          contentType: "text",
+        });
+        const updated = await defaultKnowledge.updateDocument(doc.id, { title: "Updated" }, UUID1 as any, "acct-1" as any);
+        assert(updated !== null, "update returned document");
+        const upd = updated!;
+        assert(upd.title === "Updated", "title updated");
+        assert((upd.updatedAt ?? "") >= (doc.updatedAt ?? ""), "updatedAt not earlier than original");
+      }),
+
+      test("update document rejects wrong user", async () => {
+        const doc = await defaultKnowledge.ingest({
+          userId: UUID1 as any,
+          accountId: "acct-1" as any,
+          source: "/docs/owned.md",
+          title: "Owned",
+          content: "Owned by user 1.",
+          contentType: "text",
+        });
+        const updated = await defaultKnowledge.updateDocument(doc.id, { title: "Hacked" }, UUID2 as any, "acct-1" as any);
+        assert(updated === null, "update rejected for wrong user");
+      }),
+
+      test("update document rejects wrong account", async () => {
+        const doc = await defaultKnowledge.ingest({
+          userId: UUID1 as any,
+          accountId: "acct-1" as any,
+          source: "/docs/owned2.md",
+          title: "Owned",
+          content: "Owned by account 1.",
+          contentType: "text",
+        });
+        const updated = await defaultKnowledge.updateDocument(doc.id, { title: "Hacked" }, UUID1 as any, "acct-2" as any);
+        assert(updated === null, "update rejected for wrong account");
+      }),
+
+      test("delete document removes it and its chunks", async () => {
+        const doc = await defaultKnowledge.ingest({
+          userId: UUID1 as any,
+          source: "/docs/delete.md",
+          title: "To Delete",
+          content: "This will be deleted.",
+          contentType: "text",
+        });
+        const deleted = await defaultKnowledge.deleteDocument(doc.id, UUID1 as any);
+        assert(deleted === true, "delete returned true");
+        const found = await defaultKnowledge.getDocumentAsync(doc.id);
+        assert(found === undefined, "document not found after delete");
+        const docs = await defaultKnowledge.listDocumentsAsync(UUID1 as any);
+        assert(!docs.some((d) => d.id === doc.id), "document not in list");
+      }),
+
+      test("delete document rejects wrong user", async () => {
+        const doc = await defaultKnowledge.ingest({
+          userId: UUID1 as any,
+          source: "/docs/owned3.md",
+          title: "Owned",
+          content: "Owned by user 1.",
+          contentType: "text",
+        });
+        const deleted = await defaultKnowledge.deleteDocument(doc.id, UUID2 as any);
+        assert(deleted === false, "delete rejected for wrong user");
+      }),
+
+      test("retrieve enforces tenant isolation by accountId", async () => {
+        await defaultKnowledge.ingest({
+          userId: UUID1 as any,
+          accountId: "acct-a" as any,
+          source: "/docs/acct-a.md",
+          title: "Account A Doc",
+          content: "Account A secret data.",
+          contentType: "text",
+        });
+        await defaultKnowledge.ingest({
+          userId: UUID1 as any,
+          accountId: "acct-b" as any,
+          source: "/docs/acct-b.md",
+          title: "Account B Doc",
+          content: "Account B secret data.",
+          contentType: "text",
+        });
+
+        const resultsA = await defaultKnowledge.retrieve({
+          userId: UUID1 as any,
+          accountId: "acct-a" as any,
+          query: "secret",
+          limit: 5,
+        });
+        assert(resultsA.length > 0, "account A can access its docs");
+        assert(!resultsA.some((r) => r.title === "Account B Doc"), "account A cannot see account B docs");
+
+        const resultsB = await defaultKnowledge.retrieve({
+          userId: UUID1 as any,
+          accountId: "acct-b" as any,
+          query: "secret",
+          limit: 5,
+        });
+        assert(resultsB.length > 0, "account B can access its docs");
+        assert(!resultsB.some((r) => r.title === "Account A Doc"), "account B cannot see account A docs");
+      }),
+
+      test("listDocumentsAsync respects accountId filter", async () => {
+        await defaultKnowledge.ingest({
+          userId: UUID1 as any,
+          accountId: "acct-x" as any,
+          source: "/docs/x.md",
+          title: "Doc X",
+          content: "Content X.",
+          contentType: "text",
+        });
+        await defaultKnowledge.ingest({
+          userId: UUID1 as any,
+          accountId: "acct-y" as any,
+          source: "/docs/y.md",
+          title: "Doc Y",
+          content: "Content Y.",
+          contentType: "text",
+        });
+
+        const docsX = await defaultKnowledge.listDocumentsAsync(UUID1 as any, "acct-x" as any);
+        assert(docsX.length === 1, "only doc X for acct-x");
+        assert(docsX[0]!.title === "Doc X", "doc X title correct");
+
+        const docsY = await defaultKnowledge.listDocumentsAsync(UUID1 as any, "acct-y" as any);
+        assert(docsY.length === 1, "only doc Y for acct-y");
+        assert(docsY[0]!.title === "Doc Y", "doc Y title correct");
+      }),
     ],
   });
 }
@@ -358,6 +697,7 @@ async function runAnalyticsSuite(): Promise<TestSuiteResult> {
       test("register and list metrics", () => {
         defaultAnalytics.registerMetric({
           id: "m_test" as any,
+          userId: UUID1 as any,
           name: "Test Metric",
           formula: "sum(x)",
           unit: "count",
@@ -371,6 +711,7 @@ async function runAnalyticsSuite(): Promise<TestSuiteResult> {
       }),
       test("record and query value", () => {
         defaultAnalytics.recordValue({
+          id: "mv_test" as any,
           metricId: "m_test" as any,
           value: 42,
           asOf: new Date().toISOString(),
@@ -406,6 +747,36 @@ async function runAnalyticsSuite(): Promise<TestSuiteResult> {
         assert(fc.points.length === 3, "forecast points");
         assert(fc.points.every((p) => p.isForecast === true), "all points forecast");
         assert(fc.assumption.includes("not an actual"), "assumption warns not actual");
+      }),
+      test("analytics accountId tenant isolation", () => {
+        defaultAnalytics.registerMetric({
+          id: "m_acct_a" as any,
+          userId: UUID1 as any,
+          accountId: "acct-a" as any,
+          name: "Metric A",
+          formula: "sum(x)",
+          unit: "count",
+          timezone: "UTC" as any,
+          fiscalPeriod: "calendar_month" as any,
+          source: "test",
+        });
+        defaultAnalytics.registerMetric({
+          id: "m_acct_b" as any,
+          userId: UUID1 as any,
+          accountId: "acct-b" as any,
+          name: "Metric B",
+          formula: "sum(x)",
+          unit: "count",
+          timezone: "UTC" as any,
+          fiscalPeriod: "calendar_month" as any,
+          source: "test",
+        });
+        const listA = defaultAnalytics.listMetrics(UUID1 as any, "acct-a" as any);
+        assert(listA.length === 1, "only metric A for acct-a");
+        assert(listA[0]!.name === "Metric A", "metric A name correct");
+        const listB = defaultAnalytics.listMetrics(UUID1 as any, "acct-b" as any);
+        assert(listB.length === 1, "only metric B for acct-b");
+        assert(listB[0]!.name === "Metric B", "metric B name correct");
       }),
     ],
   });
@@ -473,6 +844,73 @@ async function runRoutinesSuite(): Promise<TestSuiteResult> {
         const audits = defaultRoutines.auditExecutions(UUID1 as any);
         assert(audits.length >= 1, "executions audited");
       }),
+      test("spending limit blocks execution when exceeded", async () => {
+        const r = defaultRoutines.createRoutine({
+          userId: UUID1 as any,
+          accountId: "acct-1" as any,
+          name: "Spending Limited Routine",
+          spendingLimit: "5",
+          steps: [
+            { step: 1, action: "step a", risk: "read", confirmationRequired: false },
+            { step: 2, action: "step b", risk: "read", confirmationRequired: false },
+            { step: 3, action: "step c", risk: "read", confirmationRequired: false },
+          ],
+          confirmationPolicy: "never",
+          dataSources: [], devices: [], accounts: [], recipients: [], allowedSideEffects: [],
+        });
+        // First execution: 3 steps * $1 = $3, under $5 limit.
+        const out1 = await defaultRoutines.executeRoutine(r.id, UUID1 as any);
+        assert(out1.execution.status === "succeeded", "first execution succeeds");
+        // Second execution: cumulative $6, over $5 limit.
+        try {
+          await defaultRoutines.executeRoutine(r.id, UUID1 as any);
+          assert(false, "should have thrown spending limit error");
+        } catch (err: any) {
+          assert(err.message.includes("spending limit"), "spending limit enforced: " + err.message);
+        }
+      }),
+      test("listRoutines respects accountId filter", () => {
+        defaultRoutines.createRoutine({
+          userId: UUID1 as any,
+          accountId: "acct-a" as any,
+          name: "Routine A",
+          steps: [],
+          confirmationPolicy: "never",
+          dataSources: [], devices: [], accounts: [], recipients: [], allowedSideEffects: [],
+        });
+        defaultRoutines.createRoutine({
+          userId: UUID1 as any,
+          accountId: "acct-b" as any,
+          name: "Routine B",
+          steps: [],
+          confirmationPolicy: "never",
+          dataSources: [], devices: [], accounts: [], recipients: [], allowedSideEffects: [],
+        });
+        const listA = defaultRoutines.listRoutines(UUID1 as any, "acct-a" as any);
+        assert(listA.length === 1, "only routine A for acct-a");
+        assert(listA[0]!.name === "Routine A", "routine A name correct");
+        const listB = defaultRoutines.listRoutines(UUID1 as any, "acct-b" as any);
+        assert(listB.length === 1, "only routine B for acct-b");
+        assert(listB[0]!.name === "Routine B", "routine B name correct");
+      }),
+      test("idempotency key rejects duplicate execution", async () => {
+        const r = defaultRoutines.createRoutine({
+          userId: UUID1 as any,
+          name: "Idempotent Routine",
+          steps: [{ step: 1, action: "read", risk: "read", confirmationRequired: false }],
+          confirmationPolicy: "never",
+          dataSources: [], devices: [], accounts: [], recipients: [], allowedSideEffects: [],
+        });
+        const key = "idem_key_1";
+        const out1 = await defaultRoutines.executeRoutine(r.id, UUID1 as any, { idempotencyKey: key });
+        assert(out1.execution.status === "succeeded", "first execution succeeds");
+        try {
+          await defaultRoutines.executeRoutine(r.id, UUID1 as any, { idempotencyKey: key });
+          assert(false, "should have thrown idempotency error");
+        } catch (err: any) {
+          assert(err.message.includes("Idempotency key"), "idempotency enforced: " + err.message);
+        }
+      }),
     ],
   });
 }
@@ -536,6 +974,45 @@ async function runApprovalsSuite(): Promise<TestSuiteResult> {
         assertThrows(() => {
           defaultApprovals.approve("act_a", UUID1 as any, "again");
         }, "already decided throws");
+      }),
+      test("idempotency key returns existing request", () => {
+        defaultApprovals.create({
+          actionId: "act_idem_1" as any,
+          actor: UUID1 as any,
+          action: "send email",
+          consequence: "email delivered",
+          risk: "write",
+          idempotencyKey: "idem_shared",
+          requestedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 86400000).toISOString(),
+        });
+        const req2 = defaultApprovals.create({
+          actionId: "act_idem_2" as any,
+          actor: UUID1 as any,
+          action: "different action",
+          consequence: "different result",
+          risk: "write",
+          idempotencyKey: "idem_shared",
+          requestedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 86400000).toISOString(),
+        });
+        assert(req2.actionId === "act_idem_1", "idempotency returns existing actionId");
+      }),
+      test("expired approvals are excluded from pending", () => {
+        defaultApprovals.create({
+          actionId: "act_expired" as any,
+          actor: UUID1 as any,
+          action: "expired action",
+          consequence: "nothing",
+          risk: "write",
+          idempotencyKey: "idem_expired",
+          requestedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() - 1000).toISOString(), // already expired
+        });
+        const expired = defaultApprovals.expirePending();
+        assert(expired.length >= 1, "expired approvals detected");
+        const pending = defaultApprovals.listPending();
+        assert(!pending.some((p) => p.request.actionId === "act_expired"), "expired not in pending");
       }),
     ],
   });
@@ -694,7 +1171,7 @@ async function runConnectedSuite(): Promise<TestSuiteResult> {
           parameters: { level: 50 },
           risk: "safe",
         });
-        assert(cmd.result.status === "executed", "command executed");
+        assert((cmd.result as { status: string }).status === "executed", "command executed");
         assert(cmd.hardwareEnforced === false, "safe not hardware enforced");
       }),
       test("hazardous command is hardware enforced", async () => {
@@ -758,6 +1235,26 @@ async function runConnectedSuite(): Promise<TestSuiteResult> {
         const cmds = defaultConnected.listCommands(d.id);
         assert(cmds.length >= 1, "commands listed");
       }),
+      test("connected accountId tenant isolation", () => {
+        defaultConnected.registerDevice({
+          userId: UUID1 as any,
+          accountId: "acct-x" as any,
+          type: "light",
+          platform: "web",
+        });
+        defaultConnected.registerDevice({
+          userId: UUID1 as any,
+          accountId: "acct-y" as any,
+          type: "lock",
+          platform: "web",
+        });
+        const listX = defaultConnected.listDevices(UUID1 as any, "acct-x" as any);
+        assert(listX.length === 1, "only device for acct-x");
+        assert(listX[0]!.type === "light", "device type correct");
+        const listY = defaultConnected.listDevices(UUID1 as any, "acct-y" as any);
+        assert(listY.length === 1, "only device for acct-y");
+        assert(listY[0]!.type === "lock", "device type correct");
+      }),
     ],
   });
 }
@@ -816,6 +1313,535 @@ async function runObservabilitySuite(): Promise<TestSuiteResult> {
         const rate = defaultObservability.duplicateActionRate();
         assert(rate === 0.1, "duplicate rate computed");
       }),
+      test("observability accountId tenant isolation", () => {
+        defaultObservability.recordMetric("task_completion", 1, { status: "success" }, "acct-obs-1" as any);
+        defaultObservability.recordMetric("task_completion", 1, { status: "success" }, "acct-obs-2" as any);
+        const m1 = defaultObservability.getMetrics("task_completion", "acct-obs-1" as any);
+        assert(m1.length === 1, "only metric for acct-obs-1");
+        const m2 = defaultObservability.getMetrics("task_completion", "acct-obs-2" as any);
+        assert(m2.length === 1, "only metric for acct-obs-2");
+        defaultObservability.log("info", "test log", "svc", {}, "acct-obs-1" as any);
+        const logs = defaultObservability.getLogs(undefined, undefined, "acct-obs-1" as any);
+        assert(logs.length >= 1, "log for acct-obs-1");
+      }),
+    ],
+  });
+}
+
+async function runCacheSuite(): Promise<TestSuiteResult> {
+  return runSuite({
+    name: "cache",
+    tests: [
+      test("cache accountId tenant isolation", async () => {
+        await defaultCache.set("key1", "value1", undefined, "acct-cache-1" as any);
+        await defaultCache.set("key1", "value2", undefined, "acct-cache-2" as any);
+        const v1 = await defaultCache.get("key1", "acct-cache-1" as any);
+        assert(v1 === "value1", "cache isolation acct-1");
+        const v2 = await defaultCache.get("key1", "acct-cache-2" as any);
+        assert(v2 === "value2", "cache isolation acct-2");
+      }),
+      test("cache JSON with accountId", async () => {
+        await defaultCache.setJson("obj", { foo: "bar" }, undefined, "acct-cache-json" as any);
+        const obj = await defaultCache.getJson<{ foo: string }>("obj", "acct-cache-json" as any);
+        assert(obj !== null && obj!.foo === "bar", "cache JSON roundtrip");
+      }),
+      test("cache rate limit with accountId", async () => {
+        const r1 = await defaultCache.rateLimitHit("api", 60, 100, "acct-cache-rl" as any);
+        assert(r1.hits === 1, "rate limit hit 1");
+        const r2 = await defaultCache.rateLimitHit("api", 60, 100, "acct-cache-rl" as any);
+        assert(r2.hits === 2, "rate limit hit 2");
+      }),
+    ],
+  });
+}
+
+async function runPhase2Suite(): Promise<TestSuiteResult> {
+  return runSuite({
+    name: "phase2 (persistence & tenancy)",
+    tests: [
+      test("migration files parse version and name", async () => {
+        const { readdirSync, readFileSync } = await import("fs");
+        const { join } = await import("path");
+        const migrationsDir = join(process.cwd(), "packages/database/migrations");
+        const files = readdirSync(migrationsDir).filter((f) => f.endsWith(".sql"));
+        assert(files.length >= 1, "at least one migration exists");
+        for (const file of files) {
+          const match = file.match(/^(\d+)_(.+)\.sql$/);
+          assert(match !== null, `migration ${file} matches NNNN_name.sql pattern`);
+          const sql = readFileSync(join(migrationsDir, file), "utf8");
+          assert(sql.length > 0, `migration ${file} is non-empty`);
+          assert(sql.toLowerCase().includes("create table"), `migration ${file} contains DDL`);
+        }
+      }),
+
+      test("migration 001 includes accounts, users, sessions, devices, audit, idempotency", async () => {
+        const { readFileSync } = await import("fs");
+        const { join } = await import("path");
+        const migrationsDir = join(process.cwd(), "packages/database/migrations");
+        const sql = readFileSync(join(migrationsDir, "001_initial_schema.sql"), "utf8");
+        const lower = sql.toLowerCase();
+        assert(lower.includes("create table"), "migration contains CREATE TABLE");
+        assert(lower.includes("accounts ("), "accounts table (tenancy)");
+        assert(lower.includes("users ("), "users table");
+        assert(lower.includes("sessions ("), "sessions table");
+        assert(lower.includes("devices ("), "devices table");
+        assert(lower.includes("audit_events ("), "audit_events table");
+        assert(lower.includes("idempotency_keys ("), "idempotency_keys table");
+        assert(lower.includes("account_id"), "account_id foreign key for tenancy");
+        assert(lower.includes("on delete cascade"), "cascade delete for ownership");
+        assert(lower.includes("schema_migrations"), "migration tracking table");
+      }),
+
+      test("auth enforces account isolation (tenant boundary)", async () => {
+        const regA = await defaultAuth.register({
+          email: "phase2_a@example.com",
+          password: "Password123!",
+        });
+        const regB = await defaultAuth.register({
+          email: "phase2_b@example.com",
+          password: "Password123!",
+        });
+        assert(regA.user.accountId !== regB.user.accountId, "separate accounts created");
+
+        // A's devices do not include B's devices.
+        const aDevices = await defaultAuth.listDevices(regA.user.id);
+        const bDevices = await defaultAuth.listDevices(regB.user.id);
+        const aIds = new Set(aDevices.map((d) => d.id));
+        const bIds = new Set(bDevices.map((d) => d.id));
+        for (const id of bIds) {
+          assert(!aIds.has(id), "no shared devices across accounts");
+        }
+
+        // A cannot log in on B's device.
+        const bDeviceId = bDevices[0]!.id;
+        await assertThrowsAsync(async () => {
+          await defaultAuth.login({
+            email: "phase2_a@example.com",
+            password: "Password123!",
+            deviceId: bDeviceId,
+          });
+        }, "cross-account device login rejected");
+      }),
+
+      test("device revocation cascades to sessions and refresh tokens", async () => {
+        const reg = await defaultAuth.register({
+          email: "phase2_cascade@example.com",
+          password: "Password123!",
+        });
+        const deviceId = (await defaultAuth.listDevices(reg.user.id))[0]!.id;
+        const result = await defaultAuth.login({
+          email: "phase2_cascade@example.com",
+          password: "Password123!",
+          deviceId,
+        });
+        assert((await defaultAuth.validateSession(result.accessToken)) !== null, "session valid before revoke");
+
+        await defaultAuth.revokeDevice(deviceId);
+        assert((await defaultAuth.validateSession(result.accessToken)) === null, "session invalid after device revoke");
+        assert(await defaultAuth.refresh(result.refreshToken) === null, "refresh token invalid after device revoke");
+      }),
+
+      test("idempotency key concept: same key produces deduplicated result", () => {
+        // Simulate idempotency: same key -> same result, no duplicate side effect.
+        const seen = new Set<string>();
+        function executeWithIdempotency(key: string, fn: () => string): { result: string; duplicate: boolean } {
+          if (seen.has(key)) return { result: "cached", duplicate: true };
+          seen.add(key);
+          return { result: fn(), duplicate: false };
+        }
+        const first = executeWithIdempotency("key-1", () => "action-performed");
+        const second = executeWithIdempotency("key-1", () => "action-performed");
+        assert(first.duplicate === false, "first execution not duplicate");
+        assert(second.duplicate === true, "second execution is duplicate");
+        assert(first.result === "action-performed", "first result correct");
+        assert(second.result === "cached", "second result is cached");
+      }),
+
+      test("encryption at rest placeholder: sensitive fields redacted/hashed", async () => {
+        // Token hashing (never store plaintext).
+        const { createHash } = await import("crypto");
+        const plaintext = "refresh_abc123";
+        const hash1 = createHash("sha256").update(plaintext).digest("hex");
+        const hash2 = createHash("sha256").update(plaintext).digest("hex");
+        assert(hash1 === hash2, "hash deterministic");
+        assert(hash1 !== plaintext, "hash differs from plaintext");
+        assert(hash1.length === 64, "sha256 hex length");
+
+        // Password hashing uses scrypt with salt (never plaintext).
+        const { scrypt } = await import("crypto");
+        const { promisify } = await import("util");
+        const scryptAsync = promisify(scrypt);
+        const salt = "somesalt";
+        const derived1 = (await scryptAsync("password1", salt, 64)) as Buffer;
+        const derived2 = (await scryptAsync("password1", salt, 64)) as Buffer;
+        assert(derived1.toString("hex") === derived2.toString("hex"), "scrypt deterministic with same salt");
+        const derived3 = (await scryptAsync("password2", salt, 64)) as Buffer;
+        assert(derived1.toString("hex") !== derived3.toString("hex"), "different passwords produce different hashes");
+      }),
+
+      test("audit redaction removes sensitive fields", () => {
+        const logger = new AuditLogger();
+        const ev = logger.log({
+          actor: "user_a",
+          accountId: "acct_a" as any,
+          resource: "task:1",
+          action: "create",
+          result: { password: "secret123", token: "abc", data: "x" },
+        });
+        assert((ev.result as any).password === "[REDACTED]", "password redacted");
+        assert((ev.result as any).token === "[REDACTED]", "token redacted");
+        assert((ev.result as any).data === "x", "non-sensitive data preserved");
+      }),
+
+      test("rate limiting locks after max failed attempts", async () => {
+        const email = "phase2_rate@example.com";
+        const rateKey = `login:${email}`;
+        await defaultAuth.clearFailedAttempts(rateKey);
+        // Ensure user doesn't exist so every login attempt fails.
+        let failures = 0;
+        for (let i = 0; i < 5; i++) {
+          try {
+            await defaultAuth.login({
+              email,
+              password: "wrong",
+              deviceId: "dev_x" as any,
+            });
+          } catch {
+            failures++;
+          }
+        }
+        assert(failures >= 5, "failures recorded");
+        const limited = await defaultAuth.isRateLimited(rateKey);
+        assert(limited === true, "rate limited after max failures");
+      }),
+    ],
+  });
+}
+
+async function runPhase3Suite(): Promise<TestSuiteResult> {
+  return runSuite({
+    name: "phase3 (schemas & tool contracts)",
+    tests: [
+      test("parseUserId validates and returns branded UUID", () => {
+        const id = parseUserId("11111111-1111-1111-1111-111111111111");
+        assert(id === "11111111-1111-1111-1111-111111111111", "parsed UUID matches");
+        assert(typeof id === "string", "result is a string");
+      }),
+
+      test("parseUserId rejects invalid UUID", () => {
+        assertThrows(() => parseUserId("not-a-uuid"), "invalid UUID throws");
+        assertThrows(() => parseUserId(""), "empty string throws");
+        assertThrows(() => parseUserId(null), "null throws");
+      }),
+
+      test("parseDeviceId, parseAccountId, parseTaskId validate branded IDs", () => {
+        assert(parseDeviceId("22222222-2222-2222-2222-222222222222") === "22222222-2222-2222-2222-222222222222");
+        assert(parseAccountId("33333333-3333-3333-3333-333333333333") === "33333333-3333-3333-3333-333333333333");
+        assert(parseTaskId("44444444-4444-4444-4444-444444444444") === "44444444-4444-4444-4444-444444444444");
+        assert(parseToolId("55555555-5555-5555-5555-555555555555") === "55555555-5555-5555-5555-555555555555");
+      }),
+
+      test("tool registration accepts valid definition", () => {
+        const def = {
+          id: "99999999-9999-9999-9999-999999999999",
+          name: "test_tool",
+          description: "A test tool",
+          inputSchema: z.object({ value: z.string() }),
+          outputSchema: z.object({ result: z.string() }),
+          auth: "none",
+          risk: "read" as const,
+          platforms: ["web"] as "web"[],
+          confirmationRule: "never" as const,
+          timeoutMs: 5000,
+          retries: 1,
+          idempotent: true,
+          readOnly: true,
+          async execute(input: unknown) {
+            const { value } = def.inputSchema.parse(input);
+            return { result: `echo:${value}` };
+          },
+        };
+        defaultRegistry.register(def);
+        const contract = defaultRegistry.toContract(def);
+        assert(contract.id === def.id, "contract id matches");
+        assert(contract.name === "test_tool", "contract name matches");
+      }),
+
+      test("tool registration rejects empty id", () => {
+        assertThrows(() => {
+          defaultRegistry.register({
+            id: "",
+            name: "bad_tool",
+            description: "Bad tool",
+            inputSchema: z.object({}),
+            auth: "none",
+            risk: "read" as const,
+            platforms: ["web"] as "web"[],
+            confirmationRule: "never" as const,
+            timeoutMs: 5000,
+            retries: 1,
+            idempotent: false,
+            readOnly: true,
+            async execute() { return {}; },
+          });
+        }, "empty tool id rejected");
+      }),
+
+      test("tool registration rejects missing inputSchema", () => {
+        assertThrows(() => {
+          defaultRegistry.register({
+            id: "88888888-8888-8888-8888-888888888888",
+            name: "no_schema",
+            description: "No schema tool",
+            inputSchema: undefined as any,
+            auth: "none",
+            risk: "read" as const,
+            platforms: ["web"] as "web"[],
+            confirmationRule: "never" as const,
+            timeoutMs: 5000,
+            retries: 1,
+            idempotent: false,
+            readOnly: true,
+            async execute() { return {}; },
+          });
+        }, "missing inputSchema rejected");
+      }),
+
+      test("tool registration rejects duplicate id", () => {
+        assertThrows(() => {
+          defaultRegistry.register({
+            id: "99999999-9999-9999-9999-999999999999",
+            name: "dup_tool",
+            description: "Duplicate",
+            inputSchema: z.object({}),
+            auth: "none",
+            risk: "read" as const,
+            platforms: ["web"] as "web"[],
+            confirmationRule: "never" as const,
+            timeoutMs: 5000,
+            retries: 1,
+            idempotent: false,
+            readOnly: true,
+            async execute() { return {}; },
+          });
+        }, "duplicate tool id rejected");
+      }),
+
+      test("tool execution validates input against inputSchema", async () => {
+        const toolId = "77777777-7777-7777-7777-777777777777";
+        defaultRegistry.register({
+          id: toolId,
+          name: "strict_input",
+          description: "Strict input validation",
+          inputSchema: z.object({ requiredField: z.string().min(1) }),
+          auth: "none",
+          risk: "read" as const,
+          platforms: ["web"] as "web"[],
+          confirmationRule: "never" as const,
+          timeoutMs: 5000,
+          retries: 1,
+          idempotent: true,
+          readOnly: true,
+          async execute(input: unknown) {
+            const { requiredField } = input as { requiredField: string };
+            return { received: requiredField };
+          },
+        });
+
+        const result = await defaultRegistry.execute(toolId, { requiredField: "hello" });
+        assert((result as { received: string }).received === "hello", "input passed through");
+
+        await assertThrowsAsync(async () => {
+          await defaultRegistry.execute(toolId, { missing: "field" });
+        }, "missing required field rejected");
+      }),
+
+      test("tool execution validates output against outputSchema", async () => {
+        const toolId = "66666666-6666-6666-6666-666666666666";
+        defaultRegistry.register({
+          id: toolId,
+          name: "strict_output",
+          description: "Strict output validation",
+          inputSchema: z.object({}),
+          outputSchema: z.object({ status: z.string(), value: z.number() }),
+          auth: "none",
+          risk: "read" as const,
+          platforms: ["web"] as "web"[],
+          confirmationRule: "never" as const,
+          timeoutMs: 5000,
+          retries: 1,
+          idempotent: true,
+          readOnly: true,
+          async execute() {
+            return { status: "ok", value: 42 };
+          },
+        });
+
+        const result = await defaultRegistry.execute(toolId, {});
+        assert((result as { status: string; value: number }).status === "ok", "output validated");
+        assert((result as { value: number }).value === 42, "output value correct");
+      }),
+
+      test("tool execution rejects unknown tool", async () => {
+        await assertThrowsAsync(async () => {
+          await defaultRegistry.execute("00000000-0000-0000-0000-000000000000", {});
+        }, "unknown tool rejected");
+      }),
+    ],
+  });
+}
+
+async function runOrchestratorSuite(): Promise<TestSuiteResult> {
+  return runSuite({
+    name: "orchestrator",
+    tests: [
+      test("create conversation with accountId", () => {
+        const conv = defaultOrchestrator.createConversation(UUID1 as any, DEV1 as any, "Test Conv", "acct-1" as any);
+        assert(conv.userId === UUID1, "userId set");
+        assert(conv.accountId === "acct-1", "accountId set");
+        assert(conv.deviceId === DEV1, "deviceId set");
+      }),
+      test("create task with confirmation card", () => {
+        const { task, confirmationCard } = defaultOrchestrator.createTask({
+          userId: UUID1 as any,
+          deviceId: DEV1 as any,
+          accountId: "acct-1" as any,
+          interpretation: {
+            goal: "send email",
+            intent: "send email to user",
+            risk: "write",
+            tools: ["email_send"],
+            ambiguity: [],
+            planSteps: [{ action: "send email", tool: "email_send", risk: "write" }],
+          },
+        });
+        assert(task.goal === "send email", "task goal set");
+        assert(task.state === "waiting_for_confirmation", "task waiting for confirmation");
+        assert(confirmationCard !== undefined, "confirmation card created");
+        assert(confirmationCard!.action === "send email", "confirmation card action set");
+      }),
+      test("create task without confirmation for read-only", () => {
+        const { task, confirmationCard } = defaultOrchestrator.createTask({
+          userId: UUID1 as any,
+          deviceId: DEV1 as any,
+          interpretation: {
+            goal: "read file",
+            intent: "read file contents",
+            risk: "read",
+            tools: [],
+            ambiguity: [],
+            planSteps: [{ action: "read file", risk: "read" }],
+          },
+        });
+        assert(task.state === "planned", "task planned for read-only");
+        assert(confirmationCard === undefined, "no confirmation card for read-only");
+      }),
+      test("list tasks for user", () => {
+        defaultOrchestrator.createTask({
+          userId: UUID1 as any,
+          deviceId: DEV1 as any,
+          interpretation: {
+            goal: "task 1", intent: "t1", risk: "read",
+            tools: [], ambiguity: [],
+            planSteps: [{ action: "read", risk: "read" }],
+          },
+        });
+        defaultOrchestrator.createTask({
+          userId: UUID2 as any,
+          deviceId: DEV2 as any,
+          interpretation: {
+            goal: "task 2", intent: "t2", risk: "read",
+            tools: [], ambiguity: [],
+            planSteps: [{ action: "read", risk: "read" }],
+          },
+        });
+        const tasks1 = defaultOrchestrator.listTasks(UUID1 as any);
+        assert(tasks1.length >= 1, "tasks listed for user 1");
+        const tasks2 = defaultOrchestrator.listTasks(UUID2 as any);
+        assert(tasks2.length >= 1, "tasks listed for user 2");
+      }),
+      test("list tasks respects accountId filter", () => {
+        defaultOrchestrator.createTask({
+          userId: UUID1 as any,
+          deviceId: DEV1 as any,
+          accountId: "acct-a" as any,
+          interpretation: {
+            goal: "task a", intent: "ta", risk: "read",
+            tools: [], ambiguity: [],
+            planSteps: [{ action: "read", risk: "read" }],
+          },
+        });
+        defaultOrchestrator.createTask({
+          userId: UUID1 as any,
+          deviceId: DEV1 as any,
+          accountId: "acct-b" as any,
+          interpretation: {
+            goal: "task b", intent: "tb", risk: "read",
+            tools: [], ambiguity: [],
+            planSteps: [{ action: "read", risk: "read" }],
+          },
+        });
+        const listA = defaultOrchestrator.listTasks(UUID1 as any, "acct-a" as any);
+        assert(listA.length === 1, "only task a for acct-a");
+        assert(listA[0]!.goal === "task a", "task a goal correct");
+        const listB = defaultOrchestrator.listTasks(UUID1 as any, "acct-b" as any);
+        assert(listB.length === 1, "only task b for acct-b");
+        assert(listB[0]!.goal === "task b", "task b goal correct");
+      }),
+      test("confirm pending task", () => {
+        const { task } = defaultOrchestrator.createTask({
+          userId: UUID1 as any,
+          deviceId: DEV1 as any,
+          interpretation: {
+            goal: "confirmable task", intent: "ct", risk: "write",
+            tools: [], ambiguity: [],
+            planSteps: [{ action: "do something", risk: "write" }],
+          },
+        });
+        assert(task.state === "waiting_for_confirmation", "task awaiting confirmation");
+        const { task: confirmedTask, confirmed: wasConfirmed } = defaultOrchestrator.confirmTask(task.id, UUID1 as any);
+        assert(wasConfirmed === true, "confirmation succeeded");
+        assert(confirmedTask.state === "executing", "task now executing");
+      }),
+      test("confirm non-pending task returns false", () => {
+        const { task } = defaultOrchestrator.createTask({
+          userId: UUID1 as any,
+          deviceId: DEV1 as any,
+          interpretation: {
+            goal: "read-only task", intent: "rt", risk: "read",
+            tools: [], ambiguity: [],
+            planSteps: [{ action: "read", risk: "read" }],
+          },
+        });
+        const { confirmed } = defaultOrchestrator.confirmTask(task.id, UUID1 as any);
+        assert(confirmed === false, "confirmation rejected for non-pending task");
+      }),
+      test("cancel task", () => {
+        const { task } = defaultOrchestrator.createTask({
+          userId: UUID1 as any,
+          deviceId: DEV1 as any,
+          interpretation: {
+            goal: "cancellable task", intent: "ct", risk: "read",
+            tools: [], ambiguity: [],
+            planSteps: [{ action: "read", risk: "read" }],
+          },
+        });
+        const cancelled = defaultOrchestrator.cancelTask(task.id, UUID1 as any);
+        assert(cancelled.state === "cancelled", "task cancelled");
+      }),
+      test("getTask returns undefined for nonexistent", () => {
+        const task = defaultOrchestrator.getTask("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+        assert(task === undefined, "nonexistent task returns undefined");
+      }),
+      test("append and get messages", () => {
+        const conv = defaultOrchestrator.createConversation(UUID1 as any, DEV1 as any, "Msg Conv");
+        const msg = defaultOrchestrator.appendMessage(conv.id, "user", "hello");
+        assert(msg.content === "hello", "message content set");
+        assert(msg.role === "user", "message role set");
+        const msgs = defaultOrchestrator.getMessages(conv.id);
+        assert(msgs.length === 1, "one message stored");
+        assert(msgs[0]!.content === "hello", "message content retrievable");
+      }),
     ],
   });
 }
@@ -836,6 +1862,10 @@ async function main(): Promise<void> {
     runVisionSuite(),
     runConnectedSuite(),
     runObservabilitySuite(),
+    runCacheSuite(),
+    runOrchestratorSuite(),
+    runPhase2Suite(),
+    runPhase3Suite(),
   ]);
   for (const s of suites) defaultReporter.addSuite(s);
   const report = defaultReporter.report();

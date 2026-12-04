@@ -80,7 +80,7 @@ export function assertThrows(fn: () => unknown, message: string): void {
   try {
     fn();
     throw new Error(`Expected throw: ${message}`);
-  } catch (e) {
+  } catch {
     // expected
   }
 }
@@ -89,7 +89,7 @@ export async function assertThrowsAsync(fn: () => Promise<unknown>, message: str
   try {
     await fn();
     throw new Error(`Expected async throw: ${message}`);
-  } catch (e) {
+  } catch {
     // expected
   }
 }
