@@ -1,11 +1,12 @@
 import type {
+  AccountId,
   PolicyRequest,
   PolicyResponse,
   PolicyDecision,
   ToolRisk,
   Platform,
-  ConfirmationRule,
 } from "../../schemas/src/index.ts";
+import type { Database } from "../../database/src/index.ts";
 import { defaultAuth } from "../../auth/src/index.ts";
 import { defaultAudit } from "../../audit/src/index.ts";
 
@@ -41,7 +42,7 @@ class IdentityRule implements PolicyRule {
 
 class IntegrationScopeRule implements PolicyRule {
   name = "integration_scope";
-  async evaluate(request: PolicyRequest) {
+  async evaluate(_request: PolicyRequest) {
     // Default tools with auth "none" bypass integration checks.
     return { allowed: true, reason: "Integration scope OK" };
   }
@@ -62,15 +63,89 @@ class RiskRule implements PolicyRule {
 
 const RULES: PolicyRule[] = [new IdentityRule(), new IntegrationScopeRule(), new RiskRule()];
 
+export interface PolicyDecisionRecord {
+  id: string;
+  actor: string;
+  accountId?: AccountId;
+  toolId: string;
+  risk: ToolRisk;
+  platform: Platform;
+  decision: PolicyDecision;
+  reasons: string[];
+  requiredConfirmation: boolean;
+  idempotencyKey?: string;
+  createdAt: string;
+}
+
 export interface PolicyEngineOptions {
   rules?: PolicyRule[];
+  database?: Database;
 }
 
 export class PolicyEngine {
   private rules: PolicyRule[];
+  private decisions: PolicyDecisionRecord[] = [];
+  private readonly database: Database | undefined;
 
   constructor(options: PolicyEngineOptions = {}) {
     this.rules = options.rules ?? RULES;
+    this.database = options.database;
+  }
+
+  private get useDb(): boolean {
+    return this.database !== undefined;
+  }
+
+  // ------------------------------------------------------------------
+  // PostgreSQL persistence helpers
+  // ------------------------------------------------------------------
+
+  private async dbRecordDecision(d: PolicyDecisionRecord): Promise<void> {
+    if (!this.database) return;
+    await this.database.query(
+      `INSERT INTO policy_decisions (id, actor, account_id, tool_id, risk, platform,
+               decision, reasons, required_confirmation, idempotency_key, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+      [
+        d.id, d.actor, d.accountId ?? null, d.toolId, d.risk, d.platform,
+        d.decision, JSON.stringify(d.reasons), d.requiredConfirmation,
+        d.idempotencyKey ?? null, d.createdAt,
+      ],
+    );
+  }
+
+  private async dbListDecisions(actor?: string, accountId?: AccountId): Promise<PolicyDecisionRecord[]> {
+    if (!this.database) return [];
+    let sql = `SELECT id, actor, account_id AS "accountId", tool_id AS "toolId", risk,
+                     platform, decision, reasons, required_confirmation AS "requiredConfirmation",
+                     idempotency_key AS "idempotencyKey", created_at AS "createdAt"
+               FROM policy_decisions`;
+    const params: unknown[] = [];
+    const conditions: string[] = [];
+    if (actor) {
+      conditions.push(`actor = $${params.length + 1}`);
+      params.push(actor);
+    }
+    if (accountId) {
+      conditions.push(`account_id = $${params.length + 1}`);
+      params.push(accountId);
+    }
+    if (conditions.length > 0) sql += ` WHERE ` + conditions.join(" AND ");
+    sql += ` ORDER BY created_at DESC LIMIT 10000`;
+    const rows = await this.database.query<PolicyDecisionRecord & { reasons: unknown }>(sql, params);
+    return rows.map((r) => ({
+      id: r.id,
+      actor: r.actor,
+      accountId: r.accountId,
+      toolId: r.toolId,
+      risk: r.risk,
+      platform: r.platform,
+      decision: r.decision,
+      reasons: typeof r.reasons === "string" ? JSON.parse(r.reasons) : r.reasons,
+      requiredConfirmation: r.requiredConfirmation,
+      idempotencyKey: r.idempotencyKey,
+      createdAt: r.createdAt,
+    }));
   }
 
   async evaluate(request: PolicyRequest): Promise<PolicyResponse> {
@@ -100,6 +175,26 @@ export class PolicyEngine {
       idempotencyKey: decision !== "deny" ? `idem_${crypto.randomUUID()}` : undefined,
     };
 
+    const record: PolicyDecisionRecord = {
+      id: crypto.randomUUID(),
+      actor: request.actor,
+      accountId: request.accountId,
+      toolId: request.toolId,
+      risk: request.risk,
+      platform: request.platform,
+      decision: response.decision,
+      reasons: response.reasons,
+      requiredConfirmation: response.requiredConfirmation,
+      idempotencyKey: response.idempotencyKey,
+      createdAt: new Date().toISOString(),
+    };
+
+    if (this.useDb) {
+      void this.dbRecordDecision(record);
+    } else {
+      this.decisions.push(record);
+    }
+
     defaultAudit.log({
       actor: request.actor,
       accountId: request.accountId,
@@ -111,6 +206,28 @@ export class PolicyEngine {
     });
 
     return response;
+  }
+
+  async evaluateAsync(request: PolicyRequest): Promise<PolicyResponse> {
+    return this.evaluate(request);
+  }
+
+  listDecisions(actor?: string, accountId?: AccountId): PolicyDecisionRecord[] {
+    if (this.useDb) {
+      return [];
+    }
+    return this.decisions.filter((d) => {
+      if (actor && d.actor !== actor) return false;
+      if (accountId && (!d.accountId || d.accountId !== accountId)) return false;
+      return true;
+    });
+  }
+
+  async listDecisionsAsync(actor?: string, accountId?: AccountId): Promise<PolicyDecisionRecord[]> {
+    if (this.useDb) {
+      return this.dbListDecisions(actor, accountId);
+    }
+    return Promise.resolve(this.listDecisions(actor, accountId));
   }
 
   addRule(rule: PolicyRule): void {

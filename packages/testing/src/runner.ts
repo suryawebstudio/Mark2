@@ -20,6 +20,7 @@ import { defaultHandoff } from "../../approvals/src/index.ts";
 import { defaultVision } from "../../vision/src/index.ts";
 import { defaultConnected } from "../../connected/src/index.ts";
 import { defaultObservability } from "../../observability/src/index.ts";
+import { defaultCache } from "../../cache/src/index.ts";
 import { z } from "zod";
 import {
   parseUserId, parseDeviceId, parseAccountId, parseTaskId, parseToolId,
@@ -327,6 +328,20 @@ async function runPolicySuite(): Promise<TestSuiteResult> {
           platform: "web",
         });
         assert(res.requiredConfirmation === true, "write requires confirmation");
+      }),
+      test("policy accountId tenant isolation - list decisions", async () => {
+        const acctId = (globalThis as any).__mark_test_account_id;
+        await defaultPolicy.evaluate({
+          actor: (globalThis as any).__mark_test_session_id,
+          accountId: acctId,
+          toolId: "search_web",
+          input: {},
+          risk: "read",
+          platform: "web",
+        });
+        const decisions = await defaultPolicy.listDecisionsAsync(undefined, acctId);
+        assert(decisions.length >= 1, "policy decisions listed for account");
+        assert(decisions.some((d) => d.accountId === acctId), "decision has accountId");
       }),
     ],
   });
@@ -1298,6 +1313,44 @@ async function runObservabilitySuite(): Promise<TestSuiteResult> {
         const rate = defaultObservability.duplicateActionRate();
         assert(rate === 0.1, "duplicate rate computed");
       }),
+      test("observability accountId tenant isolation", () => {
+        defaultObservability.recordMetric("task_completion", 1, { status: "success" }, "acct-obs-1" as any);
+        defaultObservability.recordMetric("task_completion", 1, { status: "success" }, "acct-obs-2" as any);
+        const m1 = defaultObservability.getMetrics("task_completion", "acct-obs-1" as any);
+        assert(m1.length === 1, "only metric for acct-obs-1");
+        const m2 = defaultObservability.getMetrics("task_completion", "acct-obs-2" as any);
+        assert(m2.length === 1, "only metric for acct-obs-2");
+        defaultObservability.log("info", "test log", "svc", {}, "acct-obs-1" as any);
+        const logs = defaultObservability.getLogs(undefined, undefined, "acct-obs-1" as any);
+        assert(logs.length >= 1, "log for acct-obs-1");
+      }),
+    ],
+  });
+}
+
+async function runCacheSuite(): Promise<TestSuiteResult> {
+  return runSuite({
+    name: "cache",
+    tests: [
+      test("cache accountId tenant isolation", async () => {
+        await defaultCache.set("key1", "value1", undefined, "acct-cache-1" as any);
+        await defaultCache.set("key1", "value2", undefined, "acct-cache-2" as any);
+        const v1 = await defaultCache.get("key1", "acct-cache-1" as any);
+        assert(v1 === "value1", "cache isolation acct-1");
+        const v2 = await defaultCache.get("key1", "acct-cache-2" as any);
+        assert(v2 === "value2", "cache isolation acct-2");
+      }),
+      test("cache JSON with accountId", async () => {
+        await defaultCache.setJson("obj", { foo: "bar" }, undefined, "acct-cache-json" as any);
+        const obj = await defaultCache.getJson<{ foo: string }>("obj", "acct-cache-json" as any);
+        assert(obj !== null && obj!.foo === "bar", "cache JSON roundtrip");
+      }),
+      test("cache rate limit with accountId", async () => {
+        const r1 = await defaultCache.rateLimitHit("api", 60, 100, "acct-cache-rl" as any);
+        assert(r1.hits === 1, "rate limit hit 1");
+        const r2 = await defaultCache.rateLimitHit("api", 60, 100, "acct-cache-rl" as any);
+        assert(r2.hits === 2, "rate limit hit 2");
+      }),
     ],
   });
 }
@@ -1809,6 +1862,7 @@ async function main(): Promise<void> {
     runVisionSuite(),
     runConnectedSuite(),
     runObservabilitySuite(),
+    runCacheSuite(),
     runOrchestratorSuite(),
     runPhase2Suite(),
     runPhase3Suite(),

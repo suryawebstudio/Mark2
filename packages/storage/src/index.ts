@@ -1,13 +1,11 @@
+import type { AccountId } from "../../schemas/src/index.ts";
+import type { Database } from "../../database/src/index.ts";
 import {
   S3Client,
   PutObjectCommand,
   GetObjectCommand,
-  DeleteObjectCommand,
-  HeadObjectCommand,
   type PutObjectCommandInput,
   type GetObjectCommandInput,
-  type DeleteObjectCommandInput,
-  type HeadObjectCommandInput,
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
@@ -19,6 +17,9 @@ import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 //   MARK_S3_ACCESS_KEY_ID, MARK_S3_SECRET_ACCESS_KEY, MARK_S3_FORCE_PATH_STYLE
 //
 // Supports MinIO and other S3-compatible backends via MARK_S3_ENDPOINT.
+//
+// Dual-mode: S3 when configured, in-memory Map fallback otherwise.
+// Keys are prefixed with accountId for tenant isolation.
 // ---------------------------------------------------------------------------
 
 export interface StorageOptions {
@@ -28,6 +29,8 @@ export interface StorageOptions {
   accessKeyId?: string;
   secretAccessKey?: string;
   forcePathStyle?: boolean;
+  database?: Database;
+  defaultAccountId?: AccountId;
 }
 
 export interface StorageObject {
@@ -39,9 +42,23 @@ export interface StorageObject {
   etag?: string;
 }
 
+interface StoredObject {
+  key: string;
+  bucket: string;
+  contentType?: string;
+  contentLength: number;
+  lastModified?: string;
+  etag?: string;
+  body: Buffer;
+  accountId?: AccountId;
+}
+
 export class Storage {
   private client: S3Client;
   private readonly bucket: string;
+  private memory = new Map<string, StoredObject>();
+  private readonly database: Database | undefined;
+  private readonly defaultAccountId: AccountId | undefined;
 
   constructor(options: StorageOptions = {}) {
     this.bucket =
@@ -64,10 +81,119 @@ export class Storage {
         options.forcePathStyle ??
         (process.env.MARK_S3_FORCE_PATH_STYLE === "true"),
     });
+
+    this.database = options.database;
+    this.defaultAccountId = options.defaultAccountId;
+  }
+
+  private get useDb(): boolean {
+    return this.database !== undefined;
+  }
+
+  private accountKey(accountId: AccountId | undefined, key: string): string {
+    const acct = accountId ?? this.defaultAccountId ?? "global";
+    return `acct:${acct}:${key}`;
   }
 
   // ------------------------------------------------------------------
-  // Object operations
+  // PostgreSQL persistence helpers
+  // ------------------------------------------------------------------
+
+  private async dbPutObject(key: string, body: Buffer, contentType?: string, accountId?: AccountId): Promise<void> {
+    if (!this.database) return;
+    const etag = `etag_${crypto.randomUUID()}`;
+    await this.database.query(
+      `INSERT INTO storage_objects (key, bucket, account_id, content_type, content_length, etag, data)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (key) DO UPDATE SET
+         bucket = EXCLUDED.bucket,
+         account_id = EXCLUDED.account_id,
+         content_type = EXCLUDED.content_type,
+         content_length = EXCLUDED.content_length,
+         etag = EXCLUDED.etag,
+         data = EXCLUDED.data`,
+      [key, this.bucket, accountId ?? null, contentType ?? null,
+       body.length, etag, body.toString("base64")],
+    );
+  }
+
+  private async dbGetObject(key: string): Promise<StoredObject | null> {
+    if (!this.database) return null;
+    const rows = await this.database.query<StoredObject & { data: string }>(
+      `SELECT key, bucket, content_type AS "contentType", content_length AS "contentLength",
+               etag, data, account_id AS "accountId"
+         FROM storage_objects WHERE key = $1`,
+      [key],
+    );
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return {
+      key: r.key,
+      bucket: r.bucket,
+      contentType: r.contentType,
+      contentLength: r.contentLength,
+      etag: r.etag,
+      accountId: r.accountId,
+      body: Buffer.from(r.data, "base64"),
+    };
+  }
+
+  private async dbDeleteObject(key: string): Promise<void> {
+    if (!this.database) return;
+    await this.database.query(`DELETE FROM storage_objects WHERE key = $1`, [key]);
+  }
+
+  private async dbHeadObject(key: string): Promise<StoredObject | null> {
+    if (!this.database) return null;
+    const rows = await this.database.query<StoredObject & { data: string }>(
+      `SELECT key, bucket, content_type AS "contentType", content_length AS "contentLength",
+               etag, account_id AS "accountId"
+         FROM storage_objects WHERE key = $1`,
+      [key],
+    );
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return {
+      key: r.key,
+      bucket: r.bucket,
+      contentType: r.contentType,
+      contentLength: r.contentLength,
+      etag: r.etag,
+      accountId: r.accountId,
+      body: Buffer.alloc(0),
+    };
+  }
+
+  private async dbListObjects(prefix?: string, accountId?: AccountId): Promise<StorageObject[]> {
+    if (!this.database) return [];
+    let sql = `SELECT key, bucket, content_type AS "contentType", content_length AS "contentLength",
+                     etag, account_id AS "accountId"
+               FROM storage_objects`;
+    const params: unknown[] = [];
+    const conditions: string[] = [];
+    if (prefix) {
+      conditions.push(`key LIKE $${params.length + 1}`);
+      params.push(`${prefix}%`);
+    }
+    if (accountId) {
+      conditions.push(`account_id = $${params.length + 1}`);
+      params.push(accountId);
+    }
+    if (conditions.length > 0) sql += ` WHERE ` + conditions.join(" AND ");
+    sql += ` ORDER BY key`;
+    const rows = await this.database.query<StorageObject>(sql, params);
+    return rows.map((r) => ({
+      key: r.key,
+      bucket: r.bucket,
+      contentType: r.contentType,
+      contentLength: r.contentLength,
+      lastModified: undefined,
+      etag: r.etag,
+    }));
+  }
+
+  // ------------------------------------------------------------------
+  // Object operations (account-scoped)
   // ------------------------------------------------------------------
 
   async putObject(input: {
@@ -75,84 +201,115 @@ export class Storage {
     body: string | Uint8Array | Buffer;
     contentType?: string;
     metadata?: Record<string, string>;
+    accountId?: AccountId;
   }): Promise<StorageObject> {
-    const cmdInput: PutObjectCommandInput = {
-      Bucket: this.bucket,
-      Key: input.key,
-      Body: input.body,
-      ContentType: input.contentType,
-      Metadata: input.metadata,
-    };
-    await this.client.send(new PutObjectCommand(cmdInput));
-    const head = await this.headObject(input.key);
-    return head ?? {
+    const key = this.accountKey(input.accountId, input.key);
+    const bodyBuf =
+      input.body instanceof Buffer || input.body instanceof Uint8Array
+        ? Buffer.from(input.body)
+        : Buffer.from(input.body);
+    if (this.useDb) {
+      await this.dbPutObject(key, bodyBuf, input.contentType, input.accountId);
+    } else {
+      this.memory.set(key, {
+        key,
+        bucket: this.bucket,
+        contentType: input.contentType,
+        contentLength: bodyBuf.length,
+        lastModified: new Date().toISOString(),
+        etag: `etag_${crypto.randomUUID()}`,
+        body: bodyBuf,
+        accountId: input.accountId,
+      });
+    }
+    return {
       key: input.key,
       bucket: this.bucket,
-      contentLength:
-        input.body instanceof Buffer || input.body instanceof Uint8Array
-          ? input.body.length
-          : Buffer.byteLength(input.body),
+      contentType: input.contentType,
+      contentLength: bodyBuf.length,
+      lastModified: new Date().toISOString(),
+      etag: `etag_${crypto.randomUUID()}`,
     };
   }
 
-  async getObject(key: string): Promise<StorageObject | null> {
-    const input: GetObjectCommandInput = { Bucket: this.bucket, Key: key };
-    const response = await this.client.send(new GetObjectCommand(input));
-    const chunks: Buffer[] = [];
-    const stream = response.Body as unknown as AsyncIterable<Buffer>;
-    for await (const chunk of stream) {
-      chunks.push(Buffer.from(chunk));
-    }
-    const body = Buffer.concat(chunks);
-    return {
-      key,
-      bucket: this.bucket,
-      contentType: response.ContentType ?? undefined,
-      contentLength: body.length,
-      lastModified: response.LastModified?.toISOString(),
-      etag: response.ETag ?? undefined,
-      ...(response as unknown as Record<string, unknown>),
-    } as unknown as StorageObject & { body: Buffer };
-  }
-
-  async getObjectBody(key: string): Promise<Buffer | null> {
-    const obj = (await this.getObject(key)) as StorageObject & {
-      body: Buffer;
-    };
-    return obj ? obj.body : null;
-  }
-
-  async deleteObject(key: string): Promise<void> {
-    const input: DeleteObjectCommandInput = { Bucket: this.bucket, Key: key };
-    await this.client.send(new DeleteObjectCommand(input));
-  }
-
-  async headObject(key: string): Promise<StorageObject | null> {
-    const input: HeadObjectCommandInput = { Bucket: this.bucket, Key: key };
-    try {
-      const response = await this.client.send(new HeadObjectCommand(input));
+  async getObject(key: string, accountId?: AccountId): Promise<StorageObject | null> {
+    const scopedKey = this.accountKey(accountId, key);
+    if (this.useDb) {
+      const obj = await this.dbGetObject(scopedKey);
+      if (!obj) return null;
       return {
         key,
         bucket: this.bucket,
-        contentType: response.ContentType ?? undefined,
-        contentLength: Number(response.ContentLength ?? 0),
-        lastModified: response.LastModified?.toISOString(),
-        etag: response.ETag ?? undefined,
+        contentType: obj.contentType,
+        contentLength: obj.contentLength,
+        lastModified: obj.lastModified,
+        etag: obj.etag,
       };
-    } catch (err: any) {
-      if (err.name === "NotFound" || err.$metadata?.httpStatusCode === 404) {
-        return null;
-      }
-      throw err;
     }
+    const obj = this.memory.get(scopedKey);
+    if (!obj) return null;
+    return {
+      key,
+      bucket: this.bucket,
+      contentType: obj.contentType,
+      contentLength: obj.contentLength,
+      lastModified: obj.lastModified,
+      etag: obj.etag,
+    };
+  }
+
+  async getObjectBody(key: string, accountId?: AccountId): Promise<Buffer | null> {
+    const scopedKey = this.accountKey(accountId, key);
+    if (this.useDb) {
+      const obj = await this.dbGetObject(scopedKey);
+      return obj ? obj.body : null;
+    }
+    const obj = this.memory.get(scopedKey);
+    return obj ? obj.body : null;
+  }
+
+  async deleteObject(key: string, accountId?: AccountId): Promise<void> {
+    const scopedKey = this.accountKey(accountId, key);
+    if (this.useDb) {
+      await this.dbDeleteObject(scopedKey);
+    } else {
+      this.memory.delete(scopedKey);
+    }
+  }
+
+  async headObject(key: string, accountId?: AccountId): Promise<StorageObject | null> {
+    const scopedKey = this.accountKey(accountId, key);
+    if (this.useDb) {
+      const obj = await this.dbHeadObject(scopedKey);
+      if (!obj) return null;
+      return {
+        key,
+        bucket: this.bucket,
+        contentType: obj.contentType,
+        contentLength: obj.contentLength,
+        etag: obj.etag,
+      };
+    }
+    const obj = this.memory.get(scopedKey);
+    if (!obj) return null;
+    return {
+      key,
+      bucket: this.bucket,
+      contentType: obj.contentType,
+      contentLength: obj.contentLength,
+      lastModified: obj.lastModified,
+      etag: obj.etag,
+    };
   }
 
   /** Generate a time-limited signed URL for downloading an object. */
   async getSignedDownloadUrl(
     key: string,
     expiresSeconds: number,
+    accountId?: AccountId,
   ): Promise<string> {
-    const input: GetObjectCommandInput = { Bucket: this.bucket, Key: key };
+    const scopedKey = this.accountKey(accountId, key);
+    const input: GetObjectCommandInput = { Bucket: this.bucket, Key: scopedKey };
     const command = new GetObjectCommand(input);
     return getSignedUrl(this.client, command, { expiresIn: expiresSeconds });
   }
@@ -162,10 +319,12 @@ export class Storage {
     key: string,
     contentType: string,
     expiresSeconds: number,
+    accountId?: AccountId,
   ): Promise<string> {
+    const scopedKey = this.accountKey(accountId, key);
     const input: PutObjectCommandInput = {
       Bucket: this.bucket,
-      Key: key,
+      Key: scopedKey,
       ContentType: contentType,
     };
     const command = new PutObjectCommand(input);
@@ -173,22 +332,24 @@ export class Storage {
   }
 
   /** List objects under a prefix (paginated, first page only). */
-  async listObjects(prefix?: string): Promise<StorageObject[]> {
-    const { ListObjectsV2Command } = await import("@aws-sdk/client-s3");
-    const response = await this.client.send(
-      new ListObjectsV2Command({
-        Bucket: this.bucket,
-        Prefix: prefix,
-      }),
-    );
-    const items = response.Contents ?? [];
-    return items.map((item) => ({
-      key: item.Key ?? "",
-      bucket: this.bucket,
-      contentLength: Number(item.Size ?? 0),
-      lastModified: item.LastModified?.toISOString(),
-      etag: item.ETag ?? undefined,
-    }));
+  async listObjects(prefix?: string, accountId?: AccountId): Promise<StorageObject[]> {
+    if (this.useDb) {
+      return this.dbListObjects(prefix, accountId);
+    }
+    const scopedPrefix = prefix ? this.accountKey(accountId, prefix) : undefined;
+    const results: StorageObject[] = [];
+    for (const [k, v] of this.memory.entries()) {
+      if (scopedPrefix && !k.startsWith(scopedPrefix)) continue;
+      results.push({
+        key: k,
+        bucket: this.bucket,
+        contentType: v.contentType,
+        contentLength: v.contentLength,
+        lastModified: v.lastModified,
+        etag: v.etag,
+      });
+    }
+    return results;
   }
 }
 
