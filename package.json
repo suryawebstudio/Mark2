@@ -13,7 +13,7 @@
     "typecheck": "tsc --noEmit",
     "start:api": "tsx apps/api/src/index.ts",
     "dev:web": "vite --config apps/web/vite.config.ts",
-    "lint": "eslint 'packages/**/*.ts' 'apps/**/*.ts' 2>/dev/null || true",
+    "lint": "eslint 'packages/**/*.ts' 'apps/**/*.ts'",
     "test": "tsx packages/testing/src/runner.ts"
   },
   "dependencies": {
@@ -34,7 +34,10 @@
     "@types/react-dom": "^19.3.0",
     "@types/uuid": "^10.0.0",
     "@types/ws": "^8.5.0",
+    "@typescript-eslint/eslint-plugin": "^8.74.0",
+    "@typescript-eslint/parser": "^8.74.0",
     "@vitejs/plugin-react": "^4.3.0",
+    "eslint": "^10.16.0",
     "tsx": "^4.16.0",
     "typescript": "^5.6.0",
     "vite": "^5.4.0"

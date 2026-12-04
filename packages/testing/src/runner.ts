@@ -6,7 +6,7 @@
 // ---------------------------------------------------------------------------
 
 import { defaultAuth } from "../../auth/src/index.ts";
-import { defaultAudit, AuditLogger, redact } from "../../audit/src/index.ts";
+import { AuditLogger, redact } from "../../audit/src/index.ts";
 import { defaultPolicy } from "../../policy/src/index.ts";
 import { nextState, validateTransition, buildPlan, advanceStep, currentStep } from "../../domain/src/index.ts";
 import { defaultRegistry } from "../../tools/src/index.ts";
@@ -20,10 +20,10 @@ import { defaultVision } from "../../vision/src/index.ts";
 import { defaultConnected } from "../../connected/src/index.ts";
 import { defaultObservability } from "../../observability/src/index.ts";
 import {
-  runSuite, test, skip,
+  runSuite, test,
 } from "./harness.ts";
 import {
-  assert, assertEqual, assertThrows, assertThrowsAsync, defaultReporter,
+  assert, assertThrows, assertThrowsAsync, defaultReporter,
   type TestSuiteResult,
 } from "./reporter.ts";
 
