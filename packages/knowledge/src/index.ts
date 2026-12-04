@@ -171,11 +171,8 @@ export class KnowledgeBase {
     for (const sentence of sentences) {
       const trimmed = sentence.trim();
       if (!trimmed) continue;
-      // Heuristic: detect headings (short lines ending without period)
-      if (trimmed.length < 60 && !trimmed.endsWith(".") && !current) {
-        heading = trimmed;
-        continue;
-      }
+      // Capture the first short non-terminal line as a heading, but never drop content.
+      if (!heading && trimmed.length < 60 && !trimmed.endsWith(".")) heading = trimmed;
       if ((current + " " + trimmed).length > 500) {
         if (current) chunks.push({ heading, text: current.trim(), sourceLink: undefined, metadata: {} });
         current = trimmed;

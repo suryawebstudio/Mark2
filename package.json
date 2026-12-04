@@ -13,7 +13,8 @@
     "typecheck": "tsc --noEmit",
     "start:api": "tsx apps/api/src/index.ts",
     "dev:web": "vite --config apps/web/vite.config.ts",
-    "lint": "eslint 'packages/**/*.ts' 'apps/**/*.ts' 2>/dev/null || true"
+    "lint": "eslint 'packages/**/*.ts' 'apps/**/*.ts' 2>/dev/null || true",
+    "test": "tsx packages/testing/src/runner.ts"
   },
   "dependencies": {
     "cors": "^2.8.5",

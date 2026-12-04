@@ -1,0 +1,17 @@
+{
+  "name": "@mark/testing",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Fixtures, simulators, contract-test helpers, and test suites for MARK (spec §20)",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "test": "tsx src/runner.ts"
+  }
+}

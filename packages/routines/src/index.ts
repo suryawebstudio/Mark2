@@ -44,7 +44,7 @@ export const RoutineExecutionSchema = z.object({
   id: z.string().uuid(),
   routineId: z.string().uuid(),
   userId: z.string().uuid(),
-  status: z.enum(["planned", "executing", "succeeded", "failed", "cancelled", "killed"]),
+  status: z.enum(["planned", "executing", "succeeded", "failed", "cancelled", "killed", "waiting_for_confirmation"]),
   startedAt: z.string().datetime(),
   completedAt: z.string().datetime().optional(),
   results: z.array(z.any()).default([]),
@@ -157,12 +157,26 @@ export class RoutineEngine {
 
     try {
       for (const step of routine.steps) {
-        // Confirmation policy check
-        if (step.confirmationRequired && routine.confirmationPolicy === "always") {
-          throw new Error(`Step ${step.action} requires confirmation`);
+        // Determine whether this step needs confirmation per policy (§14).
+        let needsConfirmation = step.confirmationRequired;
+        if (routine.confirmationPolicy === "always") needsConfirmation = true;
+        if (routine.confirmationPolicy === "never") needsConfirmation = false;
+        if (routine.confirmationPolicy === "consequential") {
+          needsConfirmation = ["write", "confirm", "draft"].includes(step.risk);
         }
-        if (!step.confirmationRequired && routine.confirmationPolicy === "never") {
-          throw new Error(`Step ${step.action} not permitted under never-confirm policy`);
+
+        if (needsConfirmation) {
+          // Routine pauses for confirmation; record and stop.
+          execution.results.push({
+            step: step.step,
+            action: step.action,
+            tool: step.tool,
+            status: "waiting_for_confirmation",
+            executedAt: new Date().toISOString(),
+          });
+          execution.status = "waiting_for_confirmation";
+          execution.completedAt = new Date().toISOString();
+          break;
         }
         execution.results.push({
           step: step.step,
@@ -172,8 +186,10 @@ export class RoutineEngine {
           executedAt: new Date().toISOString(),
         });
       }
-      execution.status = "succeeded";
-      execution.completedAt = new Date().toISOString();
+      if (execution.status === "executing") {
+        execution.status = "succeeded";
+        execution.completedAt = new Date().toISOString();
+      }
     } catch (err: any) {
       execution.status = "failed";
       execution.completedAt = new Date().toISOString();
