@@ -596,13 +596,15 @@ export function createApp() {
   // ---------------------------------------------------------------------------
   app.post("/v1/knowledge/ingest", requireAuth, async (req, res) => {
     const ctx = (req as any).authContext;
-    const { source, title, content, contentType } = req.body as {
+    const { source, title, content, contentType, accountId } = req.body as {
       source?: string; title?: string; content?: string; contentType?: string;
+      accountId?: string;
     };
     if (!source || !content) return res.status(400).json({ error: "Missing source or content" });
     try {
       const document = await defaultKnowledge.ingest({
         userId: ctx.userId as any,
+        accountId: accountId ?? ctx.accountId,
         source,
         title,
         content,
@@ -616,13 +618,14 @@ export function createApp() {
 
   app.post("/v1/knowledge/retrieve", requireAuth, async (req, res) => {
     const ctx = (req as any).authContext;
-    const { query, limit, accessScope } = req.body as {
-      query?: string; limit?: number; accessScope?: string;
+    const { query, limit, accessScope, accountId } = req.body as {
+      query?: string; limit?: number; accessScope?: string; accountId?: string;
     };
     if (!query) return res.status(400).json({ error: "Missing query" });
     try {
       const results = await defaultKnowledge.retrieve({
         userId: ctx.userId as any,
+        accountId: accountId ?? ctx.accountId,
         query,
         limit: limit ?? 5,
         accessScope,
@@ -633,10 +636,46 @@ export function createApp() {
     }
   });
 
-  app.get("/v1/knowledge/documents", requireAuth, (_req, res) => {
+  app.get("/v1/knowledge/documents", requireAuth, async (_req, res) => {
     const ctx = (_req as any).authContext;
-    const documents = defaultKnowledge.listDocuments(ctx.userId as any);
+    const { accountId } = _req.query as { accountId?: string };
+    const documents = await defaultKnowledge.listDocumentsAsync(ctx.userId as any, accountId ?? ctx.accountId);
     res.json({ documents });
+  });
+
+  app.get("/v1/knowledge/documents/:id", requireAuth, async (_req, res) => {
+    const ctx = (_req as any).authContext;
+    const document = await defaultKnowledge.getDocumentAsync(_req.params.id);
+    if (!document) return res.status(404).json({ error: "Document not found" });
+    // Tenant ownership enforcement.
+    if (document.userId !== ctx.userId) return res.status(403).json({ error: "Forbidden" });
+    if (ctx.accountId && document.accountId && document.accountId !== ctx.accountId) return res.status(403).json({ error: "Forbidden" });
+    res.json({ document });
+  });
+
+  app.patch("/v1/knowledge/documents/:id", requireAuth, async (_req, res) => {
+    const ctx = (_req as any).authContext;
+    const { accountId } = _req.query as { accountId?: string };
+    const { title, accessScope, version, owner, contentType } = _req.body as {
+      title?: string; accessScope?: string; version?: string; owner?: string; contentType?: string;
+    };
+    const updates: Record<string, unknown> = {};
+    if (title !== undefined) updates.title = title;
+    if (accessScope !== undefined) updates.accessScope = accessScope;
+    if (version !== undefined) updates.version = version;
+    if (owner !== undefined) updates.owner = owner;
+    if (contentType !== undefined) updates.contentType = contentType;
+    const document = await defaultKnowledge.updateDocument(_req.params.id, updates as any, ctx.userId as any, accountId ?? ctx.accountId);
+    if (!document) return res.status(404).json({ error: "Document not found or access denied" });
+    res.json({ document });
+  });
+
+  app.delete("/v1/knowledge/documents/:id", requireAuth, async (_req, res) => {
+    const ctx = (_req as any).authContext;
+    const { accountId } = _req.query as { accountId?: string };
+    const deleted = await defaultKnowledge.deleteDocument(_req.params.id, ctx.userId as any, accountId ?? ctx.accountId);
+    if (!deleted) return res.status(404).json({ error: "Document not found or access denied" });
+    res.json({ deleted: true });
   });
 
   // ---------------------------------------------------------------------------

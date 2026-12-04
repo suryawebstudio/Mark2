@@ -512,6 +512,139 @@ async function runKnowledgeSuite(): Promise<TestSuiteResult> {
         const docs = defaultKnowledge.listDocuments(UUID1 as any);
         assert(docs.length >= 1, "documents listed for user");
       }),
+
+      test("update document metadata", async () => {
+        const doc = await defaultKnowledge.ingest({
+          userId: UUID1 as any,
+          accountId: "acct-1" as any,
+          source: "/docs/update.md",
+          title: "Original",
+          content: "Content to update.",
+          contentType: "text",
+        });
+        const updated = await defaultKnowledge.updateDocument(doc.id, { title: "Updated" }, UUID1 as any, "acct-1" as any);
+        assert(updated !== null, "update returned document");
+        assert(updated!.title === "Updated", "title updated");
+        assert(updated!.updatedAt !== doc.updatedAt, "updatedAt changed");
+      }),
+
+      test("update document rejects wrong user", async () => {
+        const doc = await defaultKnowledge.ingest({
+          userId: UUID1 as any,
+          accountId: "acct-1" as any,
+          source: "/docs/owned.md",
+          title: "Owned",
+          content: "Owned by user 1.",
+          contentType: "text",
+        });
+        const updated = await defaultKnowledge.updateDocument(doc.id, { title: "Hacked" }, UUID2 as any, "acct-1" as any);
+        assert(updated === null, "update rejected for wrong user");
+      }),
+
+      test("update document rejects wrong account", async () => {
+        const doc = await defaultKnowledge.ingest({
+          userId: UUID1 as any,
+          accountId: "acct-1" as any,
+          source: "/docs/owned2.md",
+          title: "Owned",
+          content: "Owned by account 1.",
+          contentType: "text",
+        });
+        const updated = await defaultKnowledge.updateDocument(doc.id, { title: "Hacked" }, UUID1 as any, "acct-2" as any);
+        assert(updated === null, "update rejected for wrong account");
+      }),
+
+      test("delete document removes it and its chunks", async () => {
+        const doc = await defaultKnowledge.ingest({
+          userId: UUID1 as any,
+          source: "/docs/delete.md",
+          title: "To Delete",
+          content: "This will be deleted.",
+          contentType: "text",
+        });
+        const deleted = await defaultKnowledge.deleteDocument(doc.id, UUID1 as any);
+        assert(deleted === true, "delete returned true");
+        const found = await defaultKnowledge.getDocumentAsync(doc.id);
+        assert(found === undefined, "document not found after delete");
+        const docs = await defaultKnowledge.listDocumentsAsync(UUID1 as any);
+        assert(!docs.some((d) => d.id === doc.id), "document not in list");
+      }),
+
+      test("delete document rejects wrong user", async () => {
+        const doc = await defaultKnowledge.ingest({
+          userId: UUID1 as any,
+          source: "/docs/owned3.md",
+          title: "Owned",
+          content: "Owned by user 1.",
+          contentType: "text",
+        });
+        const deleted = await defaultKnowledge.deleteDocument(doc.id, UUID2 as any);
+        assert(deleted === false, "delete rejected for wrong user");
+      }),
+
+      test("retrieve enforces tenant isolation by accountId", async () => {
+        await defaultKnowledge.ingest({
+          userId: UUID1 as any,
+          accountId: "acct-a" as any,
+          source: "/docs/acct-a.md",
+          title: "Account A Doc",
+          content: "Account A secret data.",
+          contentType: "text",
+        });
+        await defaultKnowledge.ingest({
+          userId: UUID1 as any,
+          accountId: "acct-b" as any,
+          source: "/docs/acct-b.md",
+          title: "Account B Doc",
+          content: "Account B secret data.",
+          contentType: "text",
+        });
+
+        const resultsA = await defaultKnowledge.retrieve({
+          userId: UUID1 as any,
+          accountId: "acct-a" as any,
+          query: "secret",
+          limit: 5,
+        });
+        assert(resultsA.length > 0, "account A can access its docs");
+        assert(!resultsA.some((r) => r.title === "Account B Doc"), "account A cannot see account B docs");
+
+        const resultsB = await defaultKnowledge.retrieve({
+          userId: UUID1 as any,
+          accountId: "acct-b" as any,
+          query: "secret",
+          limit: 5,
+        });
+        assert(resultsB.length > 0, "account B can access its docs");
+        assert(!resultsB.some((r) => r.title === "Account A Doc"), "account B cannot see account A docs");
+      }),
+
+      test("listDocumentsAsync respects accountId filter", async () => {
+        await defaultKnowledge.ingest({
+          userId: UUID1 as any,
+          accountId: "acct-x" as any,
+          source: "/docs/x.md",
+          title: "Doc X",
+          content: "Content X.",
+          contentType: "text",
+        });
+        await defaultKnowledge.ingest({
+          userId: UUID1 as any,
+          accountId: "acct-y" as any,
+          source: "/docs/y.md",
+          title: "Doc Y",
+          content: "Content Y.",
+          contentType: "text",
+        });
+
+        const docsX = await defaultKnowledge.listDocumentsAsync(UUID1 as any, "acct-x" as any);
+        assert(docsX.length === 1, "only doc X for acct-x");
+        assert(docsX[0]!.title === "Doc X", "doc X title correct");
+
+        const docsY = await defaultKnowledge.listDocumentsAsync(UUID1 as any, "acct-y" as any);
+        assert(docsY.length === 1, "only doc Y for acct-y");
+        assert(docsY[0]!.title === "Doc Y", "doc Y title correct");
+      }),
     ],
   });
 }
