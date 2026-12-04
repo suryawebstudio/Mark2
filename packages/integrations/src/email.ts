@@ -115,8 +115,8 @@ export class EmailIntegration extends IntegrationClient {
   async getEmail(input: unknown) {
     const { folder, limit, unreadOnly } = GetEmailInput.parse(input);
     const data = await this.request(`/messages?folder=${folder}&limit=${limit}`);
-    let messages = (data as any).messages ?? [];
-    if (unreadOnly) messages = messages.filter((m: any) => m.unread);
+    let messages: unknown[] = (data as { messages?: unknown[] })?.messages ?? [];
+    if (unreadOnly) messages = messages.filter((m) => (m as { unread?: boolean }).unread === true);
     return { folder, messages, count: messages.length, unreadOnly };
   }
 

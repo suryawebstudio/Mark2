@@ -15,5 +15,8 @@
     "declarationMap": true,
     "noEmit": true
   },
+  "paths": {
+    "@mark/*": ["packages/*/src/index.ts"]
+  },
   "exclude": ["node_modules", "dist", "apps/web/node_modules"]
 }

@@ -92,9 +92,9 @@ export class CalendarIntegration extends IntegrationClient {
     start.setHours(0, 0, 0, 0);
     const end = new Date(day);
     end.setHours(23, 59, 59, 999);
-    const data = (await this.request("/events")) as any;
+    const data = (await this.request("/events")) as { events?: unknown[] };
     const events = data.events ?? [];
-    const filtered = events.filter((e: any) => new Date(e.startsAt) >= start && new Date(e.startsAt) <= end);
+    const filtered = events.filter((e) => new Date((e as { startsAt: string }).startsAt) >= start && new Date((e as { startsAt: string }).startsAt) <= end);
     return { date: start.toISOString(), events: filtered.slice(0, limit), count: filtered.length };
   }
 

@@ -2,7 +2,7 @@
   "name": "@mark/audit",
   "version": "0.1.0",
   "private": true,
-  "description": "Privacy-minimized audit-event logging for MARK",
+  "description": "Append-only audit event logger with redaction and PostgreSQL persistence for MARK",
   "main": "./src/index.ts",
   "types": "./src/index.ts",
   "exports": {
@@ -10,5 +10,11 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     }
+  },
+  "dependencies": {
+    "pg": "^8.14.0"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.11.0"
   }
 }

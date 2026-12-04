@@ -134,10 +134,10 @@ export class Orchestrator {
   // Policy evaluation before executing a step
   // ------------------------------------------------------------------
 
-  evaluateStep(taskId: string, actor: string, toolId: string, input: unknown, risk: string, platform: string) {
+  async evaluateStep(taskId: string, actor: string, toolId: string, input: unknown, risk: string, platform: string) {
     const task = this.tasks.get(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
-    const decision = defaultPolicy.evaluate({
+    const decision = await defaultPolicy.evaluate({
       actor,
       accountId: task.userId as any,
       toolId,
@@ -175,7 +175,7 @@ export class Orchestrator {
     if (step.tool) {
       const tool = defaultRegistry.get(step.tool);
       if (!tool) throw new Error(`Tool not found: ${step.tool}`);
-      const { decision } = this.evaluateStep(taskId, actor, step.tool, {}, step.risk, platform);
+      const { decision } = await this.evaluateStep(taskId, actor, step.tool, {}, step.risk, platform);
       if (decision.decision === "deny") {
         task.state = "rejected" as TaskState;
         this.tasks.set(taskId, task);

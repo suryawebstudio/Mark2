@@ -1,13 +1,54 @@
 import { z } from "zod";
 import type {
   Tool,
+  ToolId,
   ToolRisk,
   ConfirmationRule,
   Platform,
-  TaskState,
 } from "../../schemas/src/index.ts";
-import type { DomainTool } from "../../domain/src/index.ts";
+import {
+  parseUserId,
+} from "../../schemas/src/index.ts";
 import { defaultIntegrations } from "../../integrations/src/index.ts";
+
+// ---------------------------------------------------------------------------
+// Typed integration client interfaces (avoid `as any` casts).
+// Each integration only implements the methods relevant to its provider.
+// ---------------------------------------------------------------------------
+
+interface EmailClient {
+  sendEmail(input: unknown): Promise<unknown>;
+  draftEmail(input: unknown): Promise<unknown>;
+  getEmail(input: unknown): Promise<unknown>;
+}
+
+interface CalendarClient {
+  createEvent(input: unknown): Promise<unknown>;
+  cancelEvent(input: unknown): Promise<unknown>;
+}
+
+interface ContactsClient {
+  getContact(input: unknown): Promise<unknown>;
+}
+
+interface FilesClient {
+  createDraft(input: unknown): Promise<unknown>;
+  editFile(input: unknown): Promise<unknown>;
+  deleteFile(input: unknown): Promise<unknown>;
+}
+
+function asEmailClient(client: unknown): EmailClient {
+  return client as EmailClient;
+}
+function asCalendarClient(client: unknown): CalendarClient {
+  return client as CalendarClient;
+}
+function asContactsClient(client: unknown): ContactsClient {
+  return client as ContactsClient;
+}
+function asFilesClient(client: unknown): FilesClient {
+  return client as FilesClient;
+}
 
 // ---------------------------------------------------------------------------
 // Tool definition (typed contract per spec section 3.6)
@@ -37,7 +78,33 @@ export interface ToolDefinition {
 export class ToolRegistry {
   private tools = new Map<string, ToolDefinition>();
 
+  /** Register a tool after validating its definition. */
   register(def: ToolDefinition): void {
+    // Validate id is a non-empty string identifier.
+    if (typeof def.id !== "string" || def.id.length === 0) {
+      throw new Error("Tool id must be a non-empty string");
+    }
+
+    // Validate inputSchema is a Zod schema.
+    if (!def.inputSchema || typeof def.inputSchema.parse !== "function") {
+      throw new Error(`Tool ${def.id}: inputSchema must be a Zod schema`);
+    }
+
+    // Validate outputSchema (if present) is a Zod schema.
+    if (def.outputSchema !== undefined && typeof def.outputSchema.parse !== "function") {
+      throw new Error(`Tool ${def.id}: outputSchema must be a Zod schema`);
+    }
+
+    // Validate execute is a function.
+    if (typeof def.execute !== "function") {
+      throw new Error(`Tool ${def.id}: execute must be a function`);
+    }
+
+    // Reject duplicate IDs.
+    if (this.tools.has(def.id)) {
+      throw new Error(`Tool already registered: ${def.id}`);
+    }
+
     this.tools.set(def.id, def);
   }
 
@@ -51,7 +118,7 @@ export class ToolRegistry {
 
   toContract(def: ToolDefinition): Tool {
     return {
-      id: def.id as any,
+      id: def.id as ToolId,
       name: def.name,
       description: def.description,
       inputSchema: def.inputSchema,
@@ -67,10 +134,26 @@ export class ToolRegistry {
     };
   }
 
+  /** Execute a tool: validate input, run, validate output. */
   async execute(id: string, input: unknown): Promise<unknown> {
     const def = this.tools.get(id);
     if (!def) throw new Error(`Unknown tool: ${id}`);
-    return def.execute(input);
+
+    // Validate input against the tool's input schema.
+    const validatedInput = def.inputSchema.parse(input);
+
+    let result: unknown;
+    try {
+      result = await def.execute(validatedInput);
+    } catch (err) {
+      throw new Error(`Tool ${id} execution failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    // Validate output against the tool's output schema (if declared).
+    if (def.outputSchema !== undefined) {
+      return def.outputSchema.parse(result);
+    }
+    return result;
   }
 }
 
@@ -234,10 +317,10 @@ export const sendEmailTool: ToolDefinition = {
   readOnly: false,
   async execute(input) {
     const { userId, provider, ...rest } = SendEmailInput.parse(input);
-    const client = defaultIntegrations.get(userId as any, provider);
+    const client = defaultIntegrations.get(parseUserId(userId), provider);
     if (!client) throw new Error(`${provider} integration not connected for user ${userId}`);
-    if (!(client as any).sendEmail) throw new Error(`${provider} integration does not support send_email`);
-    return (client as any).sendEmail(rest);
+    if (!("sendEmail" in client)) throw new Error(`${provider} integration does not support send_email`);
+    return asEmailClient(client).sendEmail(rest);
   },
 };
 
@@ -266,10 +349,10 @@ export const createEventTool: ToolDefinition = {
   readOnly: false,
   async execute(input) {
     const { userId, provider, ...rest } = CreateEventInput.parse(input);
-    const client = defaultIntegrations.get(userId as any, provider);
+    const client = defaultIntegrations.get(parseUserId(userId), provider);
     if (!client) throw new Error(`${provider} integration not connected for user ${userId}`);
-    if (!(client as any).createEvent) throw new Error(`${provider} integration does not support create_event`);
-    return (client as any).createEvent(rest);
+    if (!("createEvent" in client)) throw new Error(`${provider} integration does not support create_event`);
+    return asCalendarClient(client).createEvent(rest);
   },
 };
 
@@ -293,10 +376,10 @@ export const cancelEventTool: ToolDefinition = {
   readOnly: false,
   async execute(input) {
     const { userId, provider, eventId } = CancelEventInput.parse(input);
-    const client = defaultIntegrations.get(userId as any, provider);
+    const client = defaultIntegrations.get(parseUserId(userId), provider);
     if (!client) throw new Error(`${provider} integration not connected for user ${userId}`);
-    if (!(client as any).cancelEvent) throw new Error(`${provider} integration does not support cancel_event`);
-    return (client as any).cancelEvent(eventId);
+    if (!("cancelEvent" in client)) throw new Error(`${provider} integration does not support cancel_event`);
+    return asCalendarClient(client).cancelEvent(eventId);
   },
 };
 
@@ -310,7 +393,7 @@ export const getContactTool: ToolDefinition = {
   name: "Get contact",
   description: "Look up a contact through a connected contacts integration (read-only).",
   inputSchema: GetContactInput,
-  outputSchema: z.object({ query: z.string(), contacts: z.array(z.any()), count: z.number() }),
+  outputSchema: z.object({ query: z.string(), contacts: z.array(z.unknown()), count: z.number() }),
   auth: "oauth",
   risk: "read",
   platforms: ["web", "desktop", "mobile"],
@@ -321,10 +404,10 @@ export const getContactTool: ToolDefinition = {
   readOnly: true,
   async execute(input) {
     const { userId, provider, ...rest } = GetContactInput.parse(input);
-    const client = defaultIntegrations.get(userId as any, provider);
+    const client = defaultIntegrations.get(parseUserId(userId), provider);
     if (!client) throw new Error(`${provider} integration not connected for user ${userId}`);
-    if (!(client as any).getContact) throw new Error(`${provider} integration does not support get_contact`);
-    return (client as any).getContact(rest);
+    if (!("getContact" in client)) throw new Error(`${provider} integration does not support get_contact`);
+    return asContactsClient(client).getContact(rest);
   },
 };
 
@@ -349,10 +432,10 @@ export const createDraftFileTool: ToolDefinition = {
   readOnly: false,
   async execute(input) {
     const { userId, provider, ...rest } = CreateDraftFileInput.parse(input);
-    const client = defaultIntegrations.get(userId as any, provider);
+    const client = defaultIntegrations.get(parseUserId(userId), provider);
     if (!client) throw new Error(`${provider} integration not connected for user ${userId}`);
-    if (!(client as any).createDraft) throw new Error(`${provider} integration does not support create_draft`);
-    return (client as any).createDraft(rest);
+    if (!("createDraft" in client)) throw new Error(`${provider} integration does not support create_draft`);
+    return asFilesClient(client).createDraft(rest);
   },
 };
 
@@ -377,10 +460,10 @@ export const editFileTool: ToolDefinition = {
   readOnly: false,
   async execute(input) {
     const { userId, provider, ...rest } = EditFileInput.parse(input);
-    const client = defaultIntegrations.get(userId as any, provider);
+    const client = defaultIntegrations.get(parseUserId(userId), provider);
     if (!client) throw new Error(`${provider} integration not connected for user ${userId}`);
-    if (!(client as any).editFile) throw new Error(`${provider} integration does not support edit_file`);
-    return (client as any).editFile(rest);
+    if (!("editFile" in client)) throw new Error(`${provider} integration does not support edit_file`);
+    return asFilesClient(client).editFile(rest);
   },
 };
 
@@ -404,10 +487,10 @@ export const deleteFileTool: ToolDefinition = {
   readOnly: false,
   async execute(input) {
     const { userId, provider, ...rest } = DeleteFileInput.parse(input);
-    const client = defaultIntegrations.get(userId as any, provider);
+    const client = defaultIntegrations.get(parseUserId(userId), provider);
     if (!client) throw new Error(`${provider} integration not connected for user ${userId}`);
-    if (!(client as any).deleteFile) throw new Error(`${provider} integration does not support delete_file`);
-    return (client as any).deleteFile(rest);
+    if (!("deleteFile" in client)) throw new Error(`${provider} integration does not support delete_file`);
+    return asFilesClient(client).deleteFile(rest);
   },
 };
 

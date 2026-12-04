@@ -11,25 +11,28 @@ import { defaultAudit } from "../../audit/src/index.ts";
 
 // ---------------------------------------------------------------------------
 // Policy engine (spec section 3.7). Operates outside the model and enforces
-// authorization immediately before execution.
+// authorization immediately before evaluation.
+//
+// Note: evaluate() is async because session validation may query the database
+// (Phase 2: PostgreSQL backing store). Callers must await.
 // ---------------------------------------------------------------------------
 
 export interface PolicyRule {
   name: string;
-  evaluate(request: PolicyRequest): { allowed: boolean; reason: string };
+  evaluate(request: PolicyRequest): Promise<{ allowed: boolean; reason: string }>;
 }
 
 class IdentityRule implements PolicyRule {
   name = "identity";
-  evaluate(request: PolicyRequest) {
+  async evaluate(request: PolicyRequest) {
     if (!request.actor) {
       return { allowed: false, reason: "Unauthenticated actor" };
     }
-    const session = defaultAuth.validateSession(request.actor);
+    const session = await defaultAuth.validateSession(request.actor);
     if (!session) {
       return { allowed: false, reason: "Invalid or expired session" };
     }
-    if (request.accountId && request.accountId !== session.userId) {
+    if (request.accountId && request.accountId !== session.accountId) {
       return { allowed: false, reason: "Account mismatch" };
     }
     return { allowed: true, reason: "Identity OK" };
@@ -38,7 +41,7 @@ class IdentityRule implements PolicyRule {
 
 class IntegrationScopeRule implements PolicyRule {
   name = "integration_scope";
-  evaluate(request: PolicyRequest) {
+  async evaluate(request: PolicyRequest) {
     // Default tools with auth "none" bypass integration checks.
     return { allowed: true, reason: "Integration scope OK" };
   }
@@ -46,7 +49,7 @@ class IntegrationScopeRule implements PolicyRule {
 
 class RiskRule implements PolicyRule {
   name = "risk";
-  evaluate(request: PolicyRequest) {
+  async evaluate(request: PolicyRequest) {
     if (request.risk === "write") {
       return {
         allowed: false,
@@ -70,13 +73,13 @@ export class PolicyEngine {
     this.rules = options.rules ?? RULES;
   }
 
-  evaluate(request: PolicyRequest): PolicyResponse {
+  async evaluate(request: PolicyRequest): Promise<PolicyResponse> {
     const reasons: string[] = [];
     let decision: PolicyDecision = "allow";
     let requiresConfirmation = false;
 
     for (const rule of this.rules) {
-      const { allowed, reason } = rule.evaluate(request);
+      const { allowed, reason } = await rule.evaluate(request);
       reasons.push(`${rule.name}: ${reason}`);
       if (!allowed) {
         decision = "deny";
