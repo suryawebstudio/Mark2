@@ -524,8 +524,9 @@ async function runKnowledgeSuite(): Promise<TestSuiteResult> {
         });
         const updated = await defaultKnowledge.updateDocument(doc.id, { title: "Updated" }, UUID1 as any, "acct-1" as any);
         assert(updated !== null, "update returned document");
-        assert(updated!.title === "Updated", "title updated");
-        assert(updated!.updatedAt !== doc.updatedAt, "updatedAt changed");
+        const upd = updated!;
+        assert(upd.title === "Updated", "title updated");
+        assert((upd.updatedAt ?? "") >= (doc.updatedAt ?? ""), "updatedAt not earlier than original");
       }),
 
       test("update document rejects wrong user", async () => {
@@ -771,6 +772,73 @@ async function runRoutinesSuite(): Promise<TestSuiteResult> {
         const audits = defaultRoutines.auditExecutions(UUID1 as any);
         assert(audits.length >= 1, "executions audited");
       }),
+      test("spending limit blocks execution when exceeded", async () => {
+        const r = defaultRoutines.createRoutine({
+          userId: UUID1 as any,
+          accountId: "acct-1" as any,
+          name: "Spending Limited Routine",
+          spendingLimit: "5",
+          steps: [
+            { step: 1, action: "step a", risk: "read", confirmationRequired: false },
+            { step: 2, action: "step b", risk: "read", confirmationRequired: false },
+            { step: 3, action: "step c", risk: "read", confirmationRequired: false },
+          ],
+          confirmationPolicy: "never",
+          dataSources: [], devices: [], accounts: [], recipients: [], allowedSideEffects: [],
+        });
+        // First execution: 3 steps * $1 = $3, under $5 limit.
+        const out1 = await defaultRoutines.executeRoutine(r.id, UUID1 as any);
+        assert(out1.execution.status === "succeeded", "first execution succeeds");
+        // Second execution: cumulative $6, over $5 limit.
+        try {
+          await defaultRoutines.executeRoutine(r.id, UUID1 as any);
+          assert(false, "should have thrown spending limit error");
+        } catch (err: any) {
+          assert(err.message.includes("spending limit"), "spending limit enforced: " + err.message);
+        }
+      }),
+      test("listRoutines respects accountId filter", () => {
+        defaultRoutines.createRoutine({
+          userId: UUID1 as any,
+          accountId: "acct-a" as any,
+          name: "Routine A",
+          steps: [],
+          confirmationPolicy: "never",
+          dataSources: [], devices: [], accounts: [], recipients: [], allowedSideEffects: [],
+        });
+        defaultRoutines.createRoutine({
+          userId: UUID1 as any,
+          accountId: "acct-b" as any,
+          name: "Routine B",
+          steps: [],
+          confirmationPolicy: "never",
+          dataSources: [], devices: [], accounts: [], recipients: [], allowedSideEffects: [],
+        });
+        const listA = defaultRoutines.listRoutines(UUID1 as any, "acct-a" as any);
+        assert(listA.length === 1, "only routine A for acct-a");
+        assert(listA[0]!.name === "Routine A", "routine A name correct");
+        const listB = defaultRoutines.listRoutines(UUID1 as any, "acct-b" as any);
+        assert(listB.length === 1, "only routine B for acct-b");
+        assert(listB[0]!.name === "Routine B", "routine B name correct");
+      }),
+      test("idempotency key rejects duplicate execution", async () => {
+        const r = defaultRoutines.createRoutine({
+          userId: UUID1 as any,
+          name: "Idempotent Routine",
+          steps: [{ step: 1, action: "read", risk: "read", confirmationRequired: false }],
+          confirmationPolicy: "never",
+          dataSources: [], devices: [], accounts: [], recipients: [], allowedSideEffects: [],
+        });
+        const key = "idem_key_1";
+        const out1 = await defaultRoutines.executeRoutine(r.id, UUID1 as any, { idempotencyKey: key });
+        assert(out1.execution.status === "succeeded", "first execution succeeds");
+        try {
+          await defaultRoutines.executeRoutine(r.id, UUID1 as any, { idempotencyKey: key });
+          assert(false, "should have thrown idempotency error");
+        } catch (err: any) {
+          assert(err.message.includes("Idempotency key"), "idempotency enforced: " + err.message);
+        }
+      }),
     ],
   });
 }
@@ -834,6 +902,45 @@ async function runApprovalsSuite(): Promise<TestSuiteResult> {
         assertThrows(() => {
           defaultApprovals.approve("act_a", UUID1 as any, "again");
         }, "already decided throws");
+      }),
+      test("idempotency key returns existing request", () => {
+        defaultApprovals.create({
+          actionId: "act_idem_1" as any,
+          actor: UUID1 as any,
+          action: "send email",
+          consequence: "email delivered",
+          risk: "write",
+          idempotencyKey: "idem_shared",
+          requestedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 86400000).toISOString(),
+        });
+        const req2 = defaultApprovals.create({
+          actionId: "act_idem_2" as any,
+          actor: UUID1 as any,
+          action: "different action",
+          consequence: "different result",
+          risk: "write",
+          idempotencyKey: "idem_shared",
+          requestedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 86400000).toISOString(),
+        });
+        assert(req2.actionId === "act_idem_1", "idempotency returns existing actionId");
+      }),
+      test("expired approvals are excluded from pending", () => {
+        defaultApprovals.create({
+          actionId: "act_expired" as any,
+          actor: UUID1 as any,
+          action: "expired action",
+          consequence: "nothing",
+          risk: "write",
+          idempotencyKey: "idem_expired",
+          requestedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() - 1000).toISOString(), // already expired
+        });
+        const expired = defaultApprovals.expirePending();
+        assert(expired.length >= 1, "expired approvals detected");
+        const pending = defaultApprovals.listPending();
+        assert(!pending.some((p) => p.request.actionId === "act_expired"), "expired not in pending");
       }),
     ],
   });

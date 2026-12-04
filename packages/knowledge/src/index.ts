@@ -1,8 +1,6 @@
 import { z } from "zod";
 import type {
   UserId,
-  MemoryId,
-  MemoryCategory,
   AccountId,
 } from "../../schemas/src/index.ts";
 import type { Database } from "../../database/src/index.ts";
@@ -419,7 +417,10 @@ export class KnowledgeBase {
     }
     return Array.from(this.documents.values()).filter((d) => {
       if (d.userId !== userId) return false;
-      if (accountId && d.accountId && d.accountId !== accountId) return false;
+      if (accountId) {
+        // When filtering by account, only return docs with that exact accountId.
+        if (d.accountId !== accountId) return false;
+      }
       return true;
     });
   }
@@ -468,7 +469,6 @@ export class KnowledgeBase {
 
   /** Delete a document and all its chunks. Tenant isolation enforced. */
   async deleteDocument(id: string, userId: UserId, accountId?: AccountId): Promise<boolean> {
-    let doc: Document | undefined;
     if (this.useDb) {
       const existing = await this.dbGetDocument(id);
       if (!existing) return false;

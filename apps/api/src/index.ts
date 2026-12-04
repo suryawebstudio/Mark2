@@ -840,8 +840,9 @@ export function createApp() {
 
   app.post("/v1/routines/:id/execute", requireAuth, async (_req, res) => {
     const ctx = (_req as any).authContext;
+    const { idempotencyKey } = _req.body as { idempotencyKey?: string };
     try {
-      const out = await defaultRoutines.executeRoutine(_req.params.id, ctx.session.id);
+      const out = await defaultRoutines.executeRoutine(_req.params.id, ctx.userId as any, { idempotencyKey });
       res.json(out);
     } catch (err: any) {
       res.status(400).json({ error: err.message });
