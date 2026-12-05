@@ -400,13 +400,15 @@ export class RoutineEngine {
   // Enable/disable a routine (revocation control).
   // ------------------------------------------------------------------
 
-  setEnabled(id: string, enabled: boolean): Routine | undefined {
+  setEnabled(id: string, enabled: boolean, userId?: UserId, accountId?: AccountId): Routine | undefined {
     if (this.useDb) {
       // Synchronous setter not available in DB mode; use setEnabledAsync.
       return undefined;
     }
     const r = this.routines.get(id);
     if (!r) return undefined;
+    if (userId && r.userId !== userId) return undefined;
+    if (accountId && (!r.accountId || r.accountId !== accountId)) return undefined;
     r.enabled = enabled;
     r.updatedAt = new Date().toISOString();
     this.routines.set(id, r);
@@ -414,15 +416,17 @@ export class RoutineEngine {
     return r;
   }
 
-  async setEnabledAsync(id: string, enabled: boolean): Promise<Routine | undefined> {
+  async setEnabledAsync(id: string, enabled: boolean, userId?: UserId, accountId?: AccountId): Promise<Routine | undefined> {
     let routine: Routine | undefined;
     if (this.useDb) {
       const existing = await this.dbGetRoutine(id);
       if (!existing) return undefined;
+      if (userId && existing.userId !== userId) return undefined;
+      if (accountId && (!existing.accountId || existing.accountId !== accountId)) return undefined;
       routine = { ...existing, enabled, updatedAt: new Date().toISOString() };
       await this.dbUpdateRoutine(routine);
     } else {
-      routine = this.setEnabled(id, enabled);
+      routine = this.setEnabled(id, enabled, userId, accountId);
     }
     return routine;
   }
@@ -432,12 +436,14 @@ export class RoutineEngine {
   // Emergency stop: kills a routine and all pending executions.
   // ------------------------------------------------------------------
 
-  killRoutine(id: string): Routine | undefined {
+  killRoutine(id: string, userId?: UserId, accountId?: AccountId): Routine | undefined {
     if (this.useDb) {
       return undefined;
     }
     const r = this.routines.get(id);
     if (!r) return undefined;
+    if (userId && r.userId !== userId) return undefined;
+    if (accountId && (!r.accountId || r.accountId !== accountId)) return undefined;
     if (!r.killSwitch) throw new Error(`Routine ${id} has no kill switch`);
     r.enabled = false;
     r.updatedAt = new Date().toISOString();
@@ -447,17 +453,19 @@ export class RoutineEngine {
     return r;
   }
 
-  async killRoutineAsync(id: string): Promise<Routine | undefined> {
+  async killRoutineAsync(id: string, userId?: UserId, accountId?: AccountId): Promise<Routine | undefined> {
     let routine: Routine | undefined;
     if (this.useDb) {
       const existing = await this.dbGetRoutine(id);
       if (!existing) return undefined;
+      if (userId && existing.userId !== userId) return undefined;
+      if (accountId && (!existing.accountId || existing.accountId !== accountId)) return undefined;
       if (!existing.killSwitch) throw new Error(`Routine ${id} has no kill switch`);
       routine = { ...existing, enabled: false, updatedAt: new Date().toISOString() };
       await this.dbUpdateRoutine(routine);
       this.onKillSwitch?.(id);
     } else {
-      routine = this.killRoutine(id);
+      routine = this.killRoutine(id, userId, accountId);
     }
     return routine;
   }
@@ -468,7 +476,7 @@ export class RoutineEngine {
   // steps are simulated and recorded for audit.
   // ------------------------------------------------------------------
 
-  async executeRoutine(routineId: string, actor: string, options: { idempotencyKey?: string } = {}): Promise<{
+  async executeRoutine(routineId: string, actor: string, options: { idempotencyKey?: string; accountId?: AccountId } = {}): Promise<{
     routine: Routine;
     execution: RoutineExecution;
   }> {
@@ -497,6 +505,9 @@ export class RoutineEngine {
     // actor is the userId string in this context.
     if (routine.userId !== actor) {
       throw new Error(`Actor ${actor} is not the owner of routine ${routineId}`);
+    }
+    if (options.accountId && routine.accountId && routine.accountId !== options.accountId) {
+      throw new Error(`Account mismatch for routine ${routineId}`);
     }
 
     // Spending limit enforcement: block if cumulative spending would exceed the limit.
@@ -585,18 +596,23 @@ export class RoutineEngine {
     return { routine, execution };
   }
 
-  listExecutions(routineId: string): RoutineExecution[] {
+  listExecutions(routineId: string, userId?: UserId, accountId?: AccountId): RoutineExecution[] {
     if (this.useDb) {
       return [];
     }
-    return this.executions.get(routineId) ?? [];
+    const all = this.executions.get(routineId) ?? [];
+    return all.filter((e) => {
+      if (userId && e.userId !== userId) return false;
+      if (accountId && (!e.accountId || e.accountId !== accountId)) return false;
+      return true;
+    });
   }
 
-  async listExecutionsAsync(routineId: string): Promise<RoutineExecution[]> {
+  async listExecutionsAsync(routineId: string, userId?: UserId, accountId?: AccountId): Promise<RoutineExecution[]> {
     if (this.useDb) {
       return this.dbListExecutions(routineId);
     }
-    return Promise.resolve(this.listExecutions(routineId));
+    return Promise.resolve(this.listExecutions(routineId, userId, accountId));
   }
 
   // Audit: all executions for a user

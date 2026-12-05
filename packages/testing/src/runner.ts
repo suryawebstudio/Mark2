@@ -1116,7 +1116,7 @@ async function runVisionSuite(): Promise<TestSuiteResult> {
         assert(mode.active === true, "security check active");
         assert(mode.visibleIndicator === true, "visible indicator");
         assert(mode.localFirst === true, "local first");
-        const stopped = defaultVision.stopSecurityCheck(mode.id);
+        const stopped = defaultVision.stopSecurityCheck(mode.id, UUID1 as any);
         assert(stopped !== undefined, "stop returns mode");
         assert(stopped!.active === false, "stopped");
         assert(stopped!.stoppedAt !== undefined, "stoppedAt set");
@@ -1350,6 +1350,186 @@ async function runCacheSuite(): Promise<TestSuiteResult> {
         assert(r1.hits === 1, "rate limit hit 1");
         const r2 = await defaultCache.rateLimitHit("api", 60, 100, "acct-cache-rl" as any);
         assert(r2.hits === 2, "rate limit hit 2");
+      }),
+    ],
+  });
+}
+
+async function runPhase15TenantIsolationSuite(): Promise<TestSuiteResult> {
+  return runSuite({
+    name: "phase15 (cross-package tenant isolation)",
+    beforeEach: async () => {
+      const reg = await defaultAuth.register({
+        email: `phase15_test_${crypto.randomUUID()}@example.com`,
+        password: "Password123!",
+      });
+      const deviceId = (await defaultAuth.listDevices(reg.user.id))[0]!.id;
+      defaultAuth.createSessionSync(reg.user.id, deviceId);
+      (globalThis as any).__mark_p15_user_id = reg.user.id;
+      (globalThis as any).__mark_p15_account_id = reg.user.accountId;
+    },
+    tests: [
+      test("cache: cross-account isolation", async () => {
+        const acctA = "acct-phase15-a" as any;
+        const acctB = "acct-phase15-b" as any;
+        await defaultCache.set("shared_key", "valueA", undefined, acctA);
+        await defaultCache.set("shared_key", "valueB", undefined, acctB);
+        const vA = await defaultCache.get("shared_key", acctA);
+        const vB = await defaultCache.get("shared_key", acctB);
+        assert(vA === "valueA", "cache account A gets its own value");
+        assert(vB === "valueB", "cache account B gets its own value");
+        assert(vA !== vB, "cache values differ across accounts");
+      }),
+      test("observability: cross-account isolation", () => {
+        const acctA = "acct-obs-a" as any;
+        const acctB = "acct-obs-b" as any;
+        defaultObservability.recordMetric("test_metric", 1, {}, acctA);
+        defaultObservability.recordMetric("test_metric", 2, {}, acctB);
+        const mA = defaultObservability.getMetrics("test_metric", acctA);
+        const mB = defaultObservability.getMetrics("test_metric", acctB);
+        assert(mA.length === 1, "observability account A sees only its metric");
+        assert(mB.length === 1, "observability account B sees only its metric");
+        assert(mA[0]!.value === 1, "observability account A value correct");
+        assert(mB[0]!.value === 2, "observability account B value correct");
+      }),
+      test("policy: cross-account decision isolation", async () => {
+        const acctId = (globalThis as any).__mark_p15_account_id;
+        const sessionId = (globalThis as any).__mark_p15_user_id;
+        await defaultPolicy.evaluate({
+          actor: sessionId,
+          accountId: acctId,
+          toolId: "search_web",
+          input: {},
+          risk: "read",
+          platform: "web",
+        });
+        const decisions = await defaultPolicy.listDecisionsAsync(sessionId, acctId);
+        assert(decisions.length >= 1, "policy decisions visible for account");
+        assert(decisions.every((d) => d.accountId === acctId), "all decisions match account");
+      }),
+      test("connected: cross-account device isolation", () => {
+        const userId = (globalThis as any).__mark_p15_user_id;
+        const acctA = "acct-conn-a" as any;
+        const acctB = "acct-conn-b" as any;
+        defaultConnected.registerDevice({
+          userId,
+          accountId: acctA,
+          type: "light",
+          platform: "web",
+        });
+        defaultConnected.registerDevice({
+          userId,
+          accountId: acctB,
+          type: "thermostat",
+          platform: "web",
+        });
+        const devsA = defaultConnected.listDevices(userId, acctA);
+        const devsB = defaultConnected.listDevices(userId, acctB);
+        assert(devsA.length === 1, "connected account A sees only its device");
+        assert(devsB.length === 1, "connected account B sees only its device");
+        assert(devsA[0]!.type === "light", "connected account A device type correct");
+        assert(devsB[0]!.type === "thermostat", "connected account B device type correct");
+      }),
+      test("vision: cross-account isolation", () => {
+        const acctA = "acct-vision-a" as any;
+        const acctB = "acct-vision-b" as any;
+        defaultVision.recordSensorReading({
+          deviceId: "dev_v_a" as any,
+          accountId: acctA,
+          sensorType: "motion",
+          value: "detected",
+        });
+        defaultVision.recordSensorReading({
+          deviceId: "dev_v_b" as any,
+          accountId: acctB,
+          sensorType: "smoke",
+          value: "high",
+        });
+        const readingsA = defaultVision.listSensorReadings("dev_v_a" as any, acctA);
+        const readingsB = defaultVision.listSensorReadings("dev_v_b" as any, acctB);
+        assert(readingsA.length === 1, "vision account A sees only its reading");
+        assert(readingsB.length === 1, "vision account B sees only its reading");
+      }),
+      test("routines: cross-account isolation", () => {
+        const userId = (globalThis as any).__mark_p15_user_id;
+        const acctA = "acct-routine-a" as any;
+        const acctB = "acct-routine-b" as any;
+        defaultRoutines.createRoutine({
+          userId,
+          accountId: acctA,
+          name: "Routine A",
+          steps: [],
+          dataSources: [],
+          devices: [],
+          accounts: [],
+          recipients: [],
+          allowedSideEffects: [],
+          confirmationPolicy: "consequential" as const,
+          killSwitch: true,
+          enabled: true,
+        });
+        defaultRoutines.createRoutine({
+          userId,
+          accountId: acctB,
+          name: "Routine B",
+          steps: [],
+          dataSources: [],
+          devices: [],
+          accounts: [],
+          recipients: [],
+          allowedSideEffects: [],
+          confirmationPolicy: "consequential" as const,
+          killSwitch: true,
+          enabled: true,
+        });
+        const routinesA = defaultRoutines.listRoutines(userId, acctA);
+        const routinesB = defaultRoutines.listRoutines(userId, acctB);
+        assert(routinesA.length === 1, "routines account A sees only its routine");
+        assert(routinesB.length === 1, "routines account B sees only its routine");
+        assert(routinesA[0]!.name === "Routine A", "routines account A name correct");
+        assert(routinesB[0]!.name === "Routine B", "routines account B name correct");
+      }),
+      test("approvals: cross-account isolation", () => {
+        const userId = (globalThis as any).__mark_p15_user_id;
+        const acctA = "acct-approval-a" as any;
+        const acctB = "acct-approval-b" as any;
+        defaultApprovals.create({
+          actionId: crypto.randomUUID(),
+          actor: userId,
+          accountId: acctA,
+          action: "Action A",
+          consequence: "Consequence A",
+          risk: "write",
+          idempotencyKey: crypto.randomUUID(),
+          requestedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 86400000).toISOString(),
+        });
+        defaultApprovals.create({
+          actionId: crypto.randomUUID(),
+          actor: userId,
+          accountId: acctB,
+          action: "Action B",
+          consequence: "Consequence B",
+          risk: "write",
+          idempotencyKey: crypto.randomUUID(),
+          requestedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 86400000).toISOString(),
+        });
+        const pendingA = defaultApprovals.listPending(userId, acctA);
+        const pendingB = defaultApprovals.listPending(userId, acctB);
+        assert(pendingA.length === 1, "approvals account A sees only its request");
+        assert(pendingB.length === 1, "approvals account B sees only its request");
+      }),
+      test("tools: cross-account execution isolation", async () => {
+        const userId = (globalThis as any).__mark_p15_user_id;
+        const acctA = "acct-tools-a" as any;
+        const acctB = "acct-tools-b" as any;
+        await defaultRegistry.executeWithContext("search_web", { query: "test" }, userId, acctA);
+        await defaultRegistry.executeWithContext("search_web", { query: "test" }, userId, acctB);
+        const executionsA = await defaultRegistry.listExecutionsAsync(undefined, acctA);
+        const executionsB = await defaultRegistry.listExecutionsAsync(undefined, acctB);
+        assert(executionsA.length === 1, "tools account A sees only its execution");
+        assert(executionsB.length === 1, "tools account B sees only its execution");
       }),
     ],
   });
@@ -1863,6 +2043,7 @@ async function main(): Promise<void> {
     runConnectedSuite(),
     runObservabilitySuite(),
     runCacheSuite(),
+    runPhase15TenantIsolationSuite(),
     runOrchestratorSuite(),
     runPhase2Suite(),
     runPhase3Suite(),

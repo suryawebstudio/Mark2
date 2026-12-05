@@ -263,3 +263,110 @@ export class Cache {
 
 /** Default singleton cache instance. */
 export const defaultCache = new Cache();
+
+// ---------------------------------------------------------------------------
+// Phase 13: Idempotency enforcement
+//
+// IdempotencyManager tracks idempotency keys for write operations.
+// When a write operation is invoked with an idempotency key:
+//   1. If the key was already completed, return the stored result (replay).
+//   2. If the key is pending, reject as duplicate.
+//   3. If the key is new, register it and proceed.
+// Results are stored with a TTL for automatic cleanup.
+// ---------------------------------------------------------------------------
+
+export type IdempotencyStatus = "pending" | "completed" | "failed";
+
+export interface IdempotencyRecord {
+  key: string;
+  status: IdempotencyStatus;
+  result: unknown;
+  error?: string;
+  createdAt: string;
+  completedAt?: string;
+  ttlSeconds: number;
+}
+
+export class IdempotencyManager {
+  private records = new Map<string, IdempotencyRecord>();
+  private readonly cache: Cache;
+  private readonly defaultTtlSeconds: number;
+
+  constructor(options: { cache?: Cache; defaultTtlSeconds?: number } = {}) {
+    this.cache = options.cache ?? defaultCache;
+    this.defaultTtlSeconds = options.defaultTtlSeconds ?? 86400; // 24 hours
+  }
+
+  private recordKey(idempotencyKey: string): string {
+    return `idem:${idempotencyKey}`;
+  }
+
+  /** Check if an idempotency key exists and return its record if so. */
+  async check(idempotencyKey: string): Promise<IdempotencyRecord | null> {
+    const cached = await this.cache.getJson<IdempotencyRecord>(this.recordKey(idempotencyKey));
+    if (cached) return cached;
+    const mem = this.records.get(this.recordKey(idempotencyKey));
+    return mem ?? null;
+  }
+
+  /** Register a new idempotency key as pending. Throws if already registered. */
+  async register(idempotencyKey: string, ttlSeconds?: number): Promise<void> {
+    const existing = await this.check(idempotencyKey);
+    if (existing) {
+      if (existing.status === "completed") {
+        throw new Error(`Idempotency key ${idempotencyKey} already completed`);
+      }
+      throw new Error(`Idempotency key ${idempotencyKey} already pending`);
+    }
+    const record: IdempotencyRecord = {
+      key: idempotencyKey,
+      status: "pending",
+      result: null,
+      createdAt: new Date().toISOString(),
+      ttlSeconds: ttlSeconds ?? this.defaultTtlSeconds,
+    };
+    this.records.set(this.recordKey(idempotencyKey), record);
+    void this.cache.setJson(this.recordKey(idempotencyKey), record, record.ttlSeconds);
+  }
+
+  /** Mark an idempotency key as completed with a result. */
+  async complete(idempotencyKey: string, result: unknown): Promise<void> {
+    const existing = await this.check(idempotencyKey);
+    if (!existing) {
+      throw new Error(`Idempotency key ${idempotencyKey} not registered`);
+    }
+    const record: IdempotencyRecord = {
+      ...existing,
+      status: "completed",
+      result,
+      completedAt: new Date().toISOString(),
+    };
+    this.records.set(this.recordKey(idempotencyKey), record);
+    void this.cache.setJson(this.recordKey(idempotencyKey), record, existing.ttlSeconds);
+  }
+
+  /** Mark an idempotency key as failed. */
+  async fail(idempotencyKey: string, error: string): Promise<void> {
+    const existing = await this.check(idempotencyKey);
+    if (!existing) {
+      throw new Error(`Idempotency key ${idempotencyKey} not registered`);
+    }
+    const record: IdempotencyRecord = {
+      ...existing,
+      status: "failed",
+      error,
+      completedAt: new Date().toISOString(),
+    };
+    this.records.set(this.recordKey(idempotencyKey), record);
+    void this.cache.setJson(this.recordKey(idempotencyKey), record, existing.ttlSeconds);
+  }
+
+  /** Check if a key is a duplicate (already seen, regardless of status). */
+  async isDuplicate(idempotencyKey: string): Promise<boolean> {
+    const record = await this.check(idempotencyKey);
+    return record !== null;
+  }
+}
+
+/** Default singleton idempotency manager. */
+export const defaultIdempotency = new IdempotencyManager();
