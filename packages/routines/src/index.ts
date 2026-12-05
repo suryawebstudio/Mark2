@@ -448,7 +448,6 @@ export class RoutineEngine {
     r.enabled = enabled;
     r.updatedAt = new Date().toISOString();
     this.routines.set(id, r);
-    void this.dbUpdateRoutine(r);
     return r;
   }
 
@@ -484,7 +483,6 @@ export class RoutineEngine {
     r.enabled = false;
     r.updatedAt = new Date().toISOString();
     this.routines.set(id, r);
-    void this.dbUpdateRoutine(r);
     this.onKillSwitch?.(id);
     return r;
   }

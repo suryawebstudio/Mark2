@@ -261,8 +261,8 @@ export class ApprovalManager {
   // ------------------------------------------------------------------
 
   create(request: ApprovalRequest): ApprovalRequest {
-    if (this.useDb) {
-      throw new Error("create not available synchronously in DB mode; use createAsync");
+    if (this.useDb || this.auditLogger) {
+      throw new Error("create not available synchronously with durable dependencies; use createAsync");
     }
     // Check idempotency in-memory
     const existing = Array.from(this.requests.values()).find(
@@ -270,15 +270,6 @@ export class ApprovalManager {
     );
     if (existing) return existing.request;
     this.requests.set(request.actionId, { request, state: "pending" });
-    if (this.auditLogger) {
-      void this.auditLogger.log({
-        actor: request.actor,
-        accountId: request.accountId as AccountId | undefined,
-        resource: `approval:${request.actionId}`,
-        action: "create",
-        result: { ok: true, action: request.action, risk: request.risk },
-      });
-    }
     return request;
   }
 
@@ -497,8 +488,8 @@ export class ApprovalManager {
   // ------------------------------------------------------------------
 
   consumeApproval(actionId: string, actor: string, accountId?: AccountId): { request: ApprovalRequest; state: ApprovalState; decision?: ApprovalDecision; consumedAt?: string; consumedBy?: string } | undefined {
-    if (this.useDb) {
-      return undefined;
+    if (this.useDb || this.auditLogger) {
+      throw new Error("consumeApproval not available synchronously with durable dependencies; use consumeApprovalAsync");
     }
     const entry = this.requests.get(actionId);
     if (!entry) return undefined;
@@ -518,15 +509,6 @@ export class ApprovalManager {
     entry.consumedBy = actor;
     this.requests.set(actionId, entry);
 
-    if (this.auditLogger) {
-      void this.auditLogger.log({
-        actor,
-        accountId: entry.request.accountId as AccountId | undefined,
-        resource: `approval:${actionId}`,
-        action: "consume",
-        result: { ok: true, action: entry.request.action },
-      });
-    }
     return entry;
   }
 
@@ -919,19 +901,10 @@ export class HandoffManager {
       createdAt: new Date().toISOString(),
       resolved: false,
     };
-    if (this.useDb) {
-      throw new Error("createHandoff not available synchronously in DB mode; use createHandoffAsync");
+    if (this.useDb || this.auditLogger) {
+      throw new Error("createHandoff not available synchronously with durable dependencies; use createHandoffAsync");
     } else {
       this.handoffs.set(handoff.id, handoff);
-    }
-    if (this.auditLogger) {
-      void this.auditLogger.log({
-        actor: input.userId,
-        accountId: input.accountId,
-        resource: `handoff:${handoff.id}`,
-        action: "create_handoff",
-        result: { ok: true, goal: input.goal },
-      });
     }
     return handoff;
   }

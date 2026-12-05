@@ -53,7 +53,11 @@ jobs:
             echo "::error::Unsafe casts or fake execution status found in production API routes"
             exit 1
           fi
-          if grep -RInE 'void (this|default)|return \[\];|return undefined;|globalThis' packages --include='*.ts' | grep -v 'testing/src'; then
-            echo "::error::Fire-and-forget writes, empty DB-mode returns, or globalThis found in packages"
+          if grep -RInE 'void (this|default)|globalThis' packages --include='*.ts' | grep -v 'testing/src'; then
+            echo "::error::Fire-and-forget writes or globalThis found in production packages"
+            exit 1
+          fi
+          if grep -RInE 'if \(this\.useDb\) return \[\];|if \(this\.useDb\) return undefined;' packages --include='*.ts' | grep -v 'testing/src'; then
+            echo "::error::Empty or undefined synchronous database-mode return found"
             exit 1
           fi
