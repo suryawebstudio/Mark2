@@ -73,6 +73,7 @@ const CSRF_TOKEN_COOKIE = "csrf_token";
 export const AuthRegisterSchema = z.object({
   email: z.string().email(),
   password: z.string().min(8),
+  accountType: z.enum(["personal", "business", "organization"]).default("personal"),
 });
 
 export const AuthLoginSchema = z.object({
@@ -229,7 +230,7 @@ export const HandoffCreateSchema = z.object({
   identityReferences: z.array(z.string()).default([]),
   evidence: z.array(z.unknown()).default([]),
   actionsAttempted: z.array(z.unknown()).default([]),
-  currentStatus: z.string().default("pending"),
+  currentStatus: z.string().min(1).max(200).refine((s) => s.trim().length > 0, { message: "currentStatus must not be whitespace-only" }).default("pending"),
   missingInformation: z.array(z.string()).default([]),
   reason: z.string().min(1),
 });
@@ -239,6 +240,46 @@ export const HandoffTicketSchema = z.object({
   team: z.string().min(1),
   summary: z.string().min(1),
   priority: z.enum(["low", "medium", "high", "urgent"]).default("medium"),
+});
+
+export const QueryAccountIdSchema = z.object({
+  accountId: z.string().uuid().optional(),
+});
+
+export const IdempotencyKeySchema = z.object({
+  idempotencyKey: z.string().uuid().optional(),
+});
+
+export const AuthRefreshSchema = z.object({
+  refreshToken: z.string().min(1),
+});
+
+export const AuthDeviceRegisterSchema = z.object({
+  platform: z.string().min(1),
+  publicKey: z.string().optional(),
+});
+
+export const ModelChatSchema = z.object({
+  model: z.string().min(1),
+  messages: z.array(z.object({
+    role: z.enum(["system", "user", "assistant", "tool"]),
+    content: z.string(),
+  })).min(1),
+  temperature: z.number().min(0).max(2).optional(),
+  maxTokens: z.number().int().positive().optional(),
+  stream: z.boolean().optional(),
+});
+
+export const ObservabilityMetricsQuerySchema = z.object({
+  name: z.string().min(1).optional(),
+});
+
+export const ObservabilityAlertsQuerySchema = z.object({
+  resolved: z.enum(["true", "false"]).optional(),
+});
+
+export const EmergencyStopActivateSchema = z.object({
+  reason: z.string().min(1).optional(),
 });
 
 export const VisionSnapshotSchema = z.object({
@@ -288,8 +329,8 @@ export const ObservabilityLogSchema = z.object({
 });
 
 export const ObservabilityLogsQuerySchema = z.object({
-  level: z.enum(["debug", "info", "warn", "error"]).optional(),
-  service: z.string().optional(),
+  level: z.enum(["debug", "info", "warn", "error", "fatal"]).optional(),
+  service: z.string().min(1).optional(),
 });
 
 export const ObservabilityAlertSchema = z.object({
@@ -312,6 +353,14 @@ export const ObservabilityHealthSchema = z.object({
 
 function parseBody<T>(req: express.Request, schema: z.ZodSchema<T>): T | null {
   const result = schema.safeParse(req.body);
+  if (!result.success) {
+    return null;
+  }
+  return result.data;
+}
+
+function parseQuery<T>(req: express.Request, schema: z.ZodSchema<T>): T | null {
+  const result = schema.safeParse(req.query);
   if (!result.success) {
     return null;
   }
@@ -471,7 +520,7 @@ async function enforceIdempotency(
   _req: express.Request,
   _res: express.Response,
 ): Promise<IdempotencyOutcome> {
-  const body = _req.body as { idempotencyKey?: string } | undefined;
+  const body = parseBody(_req, IdempotencyKeySchema);
   const suppliedKey = body?.idempotencyKey;
   const key = suppliedKey ?? crypto.randomUUID();
 
@@ -663,12 +712,9 @@ export function createApp() {
   // ---------------------------------------------------------------------------
 
   app.post("/v1/auth/register", async (req, res) => {
-    const { email, password, accountType } = req.body as {
-      email?: string; password?: string; accountType?: "personal" | "business" | "organization";
-    };
-    if (!email || !password) {
-      return res.status(400).json({ error: "Missing email or password" });
-    }
+    const body = parseBody(req, AuthRegisterSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { email, password, accountType } = body;
     try {
       const result = await defaultAuth.register({
         email,
@@ -726,7 +772,9 @@ export function createApp() {
   // ---------------------------------------------------------------------------
 
   app.post("/v1/auth/refresh", async (req, res) => {
-    const { refreshToken } = req.body as { refreshToken?: string };
+    const body = parseBody(req, AuthRefreshSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { refreshToken } = body;
     if (!refreshToken) return res.status(400).json({ error: "Missing refreshToken" });
     try {
       const result = await defaultAuth.refresh(refreshToken);
@@ -795,7 +843,9 @@ export function createApp() {
     const ctx = req.authContext!;
     const accountId = enforceAccountId(ctx);
     if (!accountId) return res.status(400).json({ error: "No account associated with session" });
-    const { platform, publicKey } = req.body as { platform?: string; publicKey?: string };
+    const deviceBody = parseBody(req, AuthDeviceRegisterSchema);
+    if (!deviceBody) return res.status(400).json({ error: "Invalid request body" });
+    const { platform, publicKey } = deviceBody;
     if (!platform) return res.status(400).json({ error: "Missing platform" });
     try {
       const { device, pairingCode, pairingCodeExpiresAt } = await defaultAuth.registerDevice({
@@ -939,8 +989,8 @@ export function createApp() {
   // List tasks for user
   app.get("/v1/tasks", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { accountId: queryAccountId } = req.query as { accountId?: string };
-    const accountId = enforceAccountId(ctx, queryAccountId);
+    const query = parseQuery(req, QueryAccountIdSchema);
+    const accountId = enforceAccountId(ctx, query?.accountId);
     const tasks = await defaultOrchestrator.listTasksAsync(ctx.userId, accountId);
     res.json({ tasks });
   });
@@ -1223,8 +1273,8 @@ export function createApp() {
 
   app.get("/v1/knowledge/documents", requireAuth, async (_req, res) => {
     const ctx = _req.authContext!;
-    const { accountId: queryAccountId } = _req.query as { accountId?: string };
-    const accountId = enforceAccountId(ctx, queryAccountId);
+    const query = parseQuery(_req, QueryAccountIdSchema);
+    const accountId = enforceAccountId(ctx, query?.accountId);
     const documents = await defaultKnowledge.listDocumentsAsync(ctx.userId, accountId);
     res.json({ documents });
   });
@@ -1241,8 +1291,8 @@ export function createApp() {
 
   app.patch("/v1/knowledge/documents/:id", requireAuth, async (_req, res) => {
     const ctx = _req.authContext!;
-    const { accountId: queryAccountId } = _req.query as { accountId?: string };
-    const accountId = enforceAccountId(ctx, queryAccountId);
+    const query = parseQuery(_req, QueryAccountIdSchema);
+    const accountId = enforceAccountId(ctx, query?.accountId);
     const body = parseBody(_req, KnowledgeUpdateSchema);
     if (!body) return res.status(400).json({ error: "Invalid request body" });
     const { title, accessScope, version, owner, contentType } = body;
@@ -1259,8 +1309,8 @@ export function createApp() {
 
   app.delete("/v1/knowledge/documents/:id", requireAuth, async (_req, res) => {
     const ctx = _req.authContext!;
-    const { accountId: queryAccountId } = _req.query as { accountId?: string };
-    const accountId = enforceAccountId(ctx, queryAccountId);
+    const query = parseQuery(_req, QueryAccountIdSchema);
+    const accountId = enforceAccountId(ctx, query?.accountId);
     const deleted = await defaultKnowledge.deleteDocument(_req.params.id, ctx.userId, accountId);
     if (!deleted) return res.status(404).json({ error: "Document not found or access denied" });
     res.json({ deleted: true });
@@ -1340,14 +1390,11 @@ export function createApp() {
     res.json({ metrics });
   });
 
-  app.get("/v1/analytics/query", requireAuth, (req, res) => {
+  app.get("/v1/analytics/query", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { metric, dateRangeStart, dateRangeEnd } = req.query as {
-      metric?: string; dateRangeStart?: string; dateRangeEnd?: string;
-    };
-    if (!metric || !dateRangeStart || !dateRangeEnd) {
-      return res.status(400).json({ error: "Missing metric/date range" });
-    }
+    const query = parseQuery(req, AnalyticsQuerySchema);
+    if (!query) return res.status(400).json({ error: "Invalid query parameters" });
+    const { metric, dateRangeStart, dateRangeEnd } = query;
     try {
       const values = defaultAnalytics.query({
         userId: ctx.userId,
@@ -1796,7 +1843,6 @@ export function createApp() {
         accountId: ctx.accountId,
         command,
         parameters,
-        risk: serverRisk,
       });
       const resultOut = { command: result };
       await completeIdempotency(key, resultOut);
@@ -1839,10 +1885,11 @@ export function createApp() {
     res.json({ recorded: true });
   });
 
-  app.get("/v1/observability/metrics", requireAuth, (req, res) => {
+  app.get("/v1/observability/metrics", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { name } = req.query as { name?: string };
-    const metrics = defaultObservability.getMetrics(name, ctx.accountId);
+    const query = parseQuery(req, ObservabilityMetricsQuerySchema);
+    if (!query) return res.status(400).json({ error: "Invalid query parameters" });
+    const metrics = await defaultObservability.getMetricsAsync(query.name, ctx.accountId);
     res.json({ metrics });
   });
 
@@ -1856,10 +1903,11 @@ export function createApp() {
     res.json({ logged: true });
   });
 
-  app.get("/v1/observability/logs", requireAuth, (req, res) => {
+  app.get("/v1/observability/logs", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { level, service } = req.query as { level?: string; service?: string };
-    const logs = defaultObservability.getLogs(level as ("error" | "debug" | "info" | "warn" | "fatal") | undefined, service, ctx.accountId);
+    const query = parseQuery(req, ObservabilityLogsQuerySchema);
+    if (!query) return res.status(400).json({ error: "Invalid query parameters" });
+    const logs = await defaultObservability.getLogsAsync(query.level, query.service, ctx.accountId);
     res.json({ logs });
   });
 
@@ -1891,10 +1939,11 @@ export function createApp() {
     res.json({ alert });
   });
 
-  app.get("/v1/observability/alerts", requireAuth, (req, res) => {
+  app.get("/v1/observability/alerts", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { resolved } = req.query as { resolved?: string };
-    const alerts = defaultObservability.listAlerts(resolved === "true", ctx.accountId);
+    const query = parseQuery(req, ObservabilityAlertsQuerySchema);
+    if (!query) return res.status(400).json({ error: "Invalid query parameters" });
+    const alerts = await defaultObservability.listAlertsAsync(query.resolved === "true", ctx.accountId);
     res.json({ alerts });
   });
 
@@ -1914,7 +1963,9 @@ export function createApp() {
 
   app.post("/v1/emergency-stop/activate", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { reason } = req.body as { reason?: string };
+    const body = parseBody(req, EmergencyStopActivateSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { reason } = body;
     await defaultEmergencyStop.requireNotStopped(); // idempotent: activating when already active is allowed
     const state = await defaultEmergencyStop.activate(ctx.session.id, reason);
     res.json({ emergencyStop: state, activated: true });
@@ -1932,10 +1983,9 @@ export function createApp() {
   app.post("/v1/model/chat", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     await defaultEmergencyStop.requireNotStopped();
-    const { model, messages, temperature, maxTokens, stream } = req.body as {
-      model?: string; messages?: any[]; temperature?: number; maxTokens?: number; stream?: boolean;
-    };
-    if (!model || !messages) return res.status(400).json({ error: "Missing model or messages" });
+    const body = parseBody(req, ModelChatSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { model, messages, temperature, maxTokens, stream } = body;
     try {
       const response = await defaultModelGateway.chat({
         model,

@@ -262,16 +262,14 @@ export class ApprovalManager {
 
   create(request: ApprovalRequest): ApprovalRequest {
     if (this.useDb) {
-      // Async creation handled by createAsync; sync wrapper returns the request.
-      void this.dbCreateRequest(request);
-    } else {
-      // Check idempotency in-memory
-      const existing = Array.from(this.requests.values()).find(
-        (e) => e.request.idempotencyKey === request.idempotencyKey,
-      );
-      if (existing) return existing.request;
-      this.requests.set(request.actionId, { request, state: "pending" });
+      throw new Error("create not available synchronously in DB mode; use createAsync");
     }
+    // Check idempotency in-memory
+    const existing = Array.from(this.requests.values()).find(
+      (e) => e.request.idempotencyKey === request.idempotencyKey,
+    );
+    if (existing) return existing.request;
+    this.requests.set(request.actionId, { request, state: "pending" });
     if (this.auditLogger) {
       void this.auditLogger.log({
         actor: request.actor,
@@ -922,7 +920,7 @@ export class HandoffManager {
       resolved: false,
     };
     if (this.useDb) {
-      void this.dbCreateHandoff(handoff);
+      throw new Error("createHandoff not available synchronously in DB mode; use createHandoffAsync");
     } else {
       this.handoffs.set(handoff.id, handoff);
     }
@@ -1048,20 +1046,7 @@ export class HandoffManager {
     priority?: "low" | "medium" | "high" | "urgent";
   }): SupportTicket {
     if (this.useDb) {
-      // Synchronous for API compatibility; DB write fire-and-forget.
-      const ticket: SupportTicket = {
-        id: crypto.randomUUID(),
-        handoffId: input.handoffId,
-        userId: input.userId,
-        accountId: input.accountId,
-        team: input.team,
-        summary: input.summary,
-        priority: input.priority ?? "medium",
-        status: "open",
-        createdAt: new Date().toISOString(),
-      };
-      void this.dbCreateTicket(ticket);
-      return ticket;
+      throw new Error("createTicket not available synchronously in DB mode; use createTicketAsync");
     }
     const handoff = this.handoffs.get(input.handoffId);
     if (!handoff) throw new Error(`Handoff not found: ${input.handoffId}`);

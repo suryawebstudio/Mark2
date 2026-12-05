@@ -54,6 +54,7 @@ export interface OrchestratorOptions {
 
 export class Orchestrator {
   private tasks = new Map<string, Task>();
+  private conversations = new Map<string, Conversation>();
   private messages = new Map<string, Message[]>();
   private readonly database: Database | undefined;
   private readonly auditLogger: AuditLogger | undefined;
@@ -308,7 +309,27 @@ export class Orchestrator {
       updatedAt: now,
     };
     if (this.useDb) {
-      void this.dbCreateConversation(conversation);
+      throw new Error("createConversation not available synchronously in DB mode; use createConversationAsync");
+    }
+    this.conversations.set(conversation.id, conversation);
+    return conversation;
+  }
+
+  async createConversationAsync(userId: string, deviceId: string, title?: string, accountId?: AccountId): Promise<Conversation> {
+    const now = new Date().toISOString();
+    const conversation: Conversation = {
+      id: parseConversationId(randomUUID()),
+      userId: parseUserId(userId),
+      accountId,
+      deviceId: parseDeviceId(deviceId),
+      title,
+      createdAt: now,
+      updatedAt: now,
+    };
+    if (this.useDb) {
+      await this.dbCreateConversation(conversation);
+    } else {
+      this.conversations.set(conversation.id, conversation);
     }
     return conversation;
   }
@@ -325,14 +346,31 @@ export class Orchestrator {
     list.push(message);
     this.messages.set(conversationId, list);
     if (this.useDb) {
-      void this.dbCreateMessage(message);
+      throw new Error("appendMessage not available synchronously in DB mode; use appendMessageAsync");
+    }
+    return message;
+  }
+
+  async appendMessageAsync(conversationId: string, role: string, content: string): Promise<Message> {
+    const list = this.messages.get(conversationId) ?? [];
+    const message: Message = {
+      id: parseId(randomUUID()),
+      conversationId: parseConversationId(conversationId),
+      role: role as Message["role"],
+      content,
+      createdAt: new Date().toISOString(),
+    };
+    list.push(message);
+    this.messages.set(conversationId, list);
+    if (this.useDb) {
+      await this.dbCreateMessage(message);
     }
     return message;
   }
 
   getMessages(conversationId: string): Message[] {
     if (this.useDb) {
-      return [];
+      throw new Error("getMessages not available synchronously in DB mode; use getMessagesAsync");
     }
     return this.messages.get(conversationId) ?? [];
   }
@@ -386,13 +424,67 @@ export class Orchestrator {
     }
 
     if (this.useDb) {
-      void this.dbCreateTask(task);
+      throw new Error("createTask not available synchronously in DB mode; use createTaskAsync");
+    }
+    this.tasks.set(task.id, task);
+
+    const auditLogger = this.auditLogger ?? defaultAudit;
+    void auditLogger.log({
+      actor: input.userId,
+      accountId: input.accountId,
+      resource: `task:${task.id}`,
+      action: "create_task",
+      tool: undefined,
+      result: { state: task.state, goal: task.goal },
+    });
+    return { task, confirmationCard };
+  }
+
+  async createTaskAsync(input: {
+    userId: string;
+    deviceId: string;
+    conversationId?: string;
+    accountId?: AccountId;
+    interpretation: InterpretResult;
+  }): Promise<{ task: Task; confirmationCard?: ConfirmationCard }> {
+    const now = new Date().toISOString();
+    const task: Task = {
+      id: parseTaskId(randomUUID()),
+      userId: parseUserId(input.userId),
+      accountId: input.accountId,
+      deviceId: parseDeviceId(input.deviceId),
+      conversationId: (input.conversationId ?? undefined) as ConversationId | undefined,
+      goal: input.interpretation.goal,
+      state: "planned" as TaskState,
+      plan: buildPlan(input.interpretation.planSteps),
+      currentStepIndex: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const needsConfirmation = ["write", "confirm", "draft"].includes(input.interpretation.risk as ToolRisk);
+
+    let confirmationCard: ConfirmationCard | undefined;
+    if (needsConfirmation) {
+      task.state = "waiting_for_confirmation" as TaskState;
+      confirmationCard = {
+        actionId: parseActionId(randomUUID()),
+        action: input.interpretation.goal,
+        consequence: input.interpretation.intent,
+        risk: input.interpretation.risk as ToolRisk,
+        expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+      };
+      task.pendingConfirmation = confirmationCard;
+    }
+
+    if (this.useDb) {
+      await this.dbCreateTask(task);
     } else {
       this.tasks.set(task.id, task);
     }
 
     const auditLogger = this.auditLogger ?? defaultAudit;
-    void auditLogger.log({
+    await auditLogger.log({
       actor: input.userId,
       accountId: input.accountId,
       resource: `task:${task.id}`,
@@ -502,7 +594,7 @@ export class Orchestrator {
           this.tasks.set(taskId, task);
         }
         const auditLogger = this.auditLogger ?? defaultAudit;
-        void auditLogger.log({
+        await auditLogger.log({
           actor,
           accountId: task.accountId,
           resource: `task:${taskId}`,

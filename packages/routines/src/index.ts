@@ -333,6 +333,25 @@ export class RoutineEngine {
     );
   }
 
+  private async dbListSchedules(routineId: string): Promise<RoutineSchedule[]> {
+    if (!this.database) return [];
+    const rows = await this.database.query<RoutineSchedule & {
+      routine_id: string; next_run_at: string; created_at: string;
+    }>(
+      `SELECT id, routine_id AS "routineId", cron, next_run_at AS "nextRunAt", enabled, created_at AS "createdAt"
+       FROM routine_schedules WHERE routine_id = $1 ORDER BY next_run_at ASC`,
+      [routineId],
+    );
+    return rows.map((r) => ({
+      id: r.id,
+      routineId: r.routineId,
+      cron: r.cron,
+      nextRunAt: r.nextRunAt,
+      enabled: r.enabled,
+      createdAt: r.createdAt,
+    }));
+  }
+
   // ------------------------------------------------------------------
   // Create a routine. Tenant isolation via accountId.
   // ------------------------------------------------------------------
@@ -349,7 +368,25 @@ export class RoutineEngine {
       updatedAt: now,
     };
     if (this.useDb) {
-      void this.dbCreateRoutine(routine);
+      throw new Error("createRoutine not available synchronously in DB mode; use createRoutineAsync");
+    }
+    this.routines.set(routine.id, routine);
+    return routine;
+  }
+
+  async createRoutineAsync(input: CreateRoutineInput): Promise<Routine> {
+    const now = new Date().toISOString();
+    const routine: Routine = {
+      id: crypto.randomUUID(),
+      ...input,
+      accountId: input.accountId,
+      killSwitch: input.killSwitch ?? true,
+      enabled: input.enabled ?? true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    if (this.useDb) {
+      await this.dbCreateRoutine(routine);
     } else {
       this.routines.set(routine.id, routine);
     }
@@ -402,8 +439,7 @@ export class RoutineEngine {
 
   setEnabled(id: string, enabled: boolean, userId?: UserId, accountId?: AccountId): Routine | undefined {
     if (this.useDb) {
-      // Synchronous setter not available in DB mode; use setEnabledAsync.
-      return undefined;
+      throw new Error("setEnabled not available synchronously in DB mode; use setEnabledAsync");
     }
     const r = this.routines.get(id);
     if (!r) return undefined;
@@ -438,7 +474,7 @@ export class RoutineEngine {
 
   killRoutine(id: string, userId?: UserId, accountId?: AccountId): Routine | undefined {
     if (this.useDb) {
-      return undefined;
+      throw new Error("killRoutine not available synchronously in DB mode; use killRoutineAsync");
     }
     const r = this.routines.get(id);
     if (!r) return undefined;
@@ -598,7 +634,7 @@ export class RoutineEngine {
 
   listExecutions(routineId: string, userId?: UserId, accountId?: AccountId): RoutineExecution[] {
     if (this.useDb) {
-      return [];
+      throw new Error("listExecutions not available synchronously in DB mode; use listExecutionsAsync");
     }
     const all = this.executions.get(routineId) ?? [];
     return all.filter((e) => {
@@ -645,7 +681,24 @@ export class RoutineEngine {
       createdAt: now,
     };
     if (this.useDb) {
-      void this.dbCreateSchedule(schedule);
+      throw new Error("createSchedule not available synchronously in DB mode; use createScheduleAsync");
+    }
+    this.schedules.set(schedule.id, schedule);
+    return schedule;
+  }
+
+  async createScheduleAsync(routineId: string, cron: string): Promise<RoutineSchedule> {
+    const now = new Date().toISOString();
+    const schedule: RoutineSchedule = {
+      id: crypto.randomUUID(),
+      routineId,
+      cron,
+      nextRunAt: now,
+      enabled: true,
+      createdAt: now,
+    };
+    if (this.useDb) {
+      await this.dbCreateSchedule(schedule);
     } else {
       this.schedules.set(schedule.id, schedule);
     }
@@ -654,9 +707,16 @@ export class RoutineEngine {
 
   listSchedules(routineId: string): RoutineSchedule[] {
     if (this.useDb) {
-      return [];
+      throw new Error("listSchedules not available synchronously in DB mode; use listSchedulesAsync");
     }
     return Array.from(this.schedules.values()).filter((s) => s.routineId === routineId);
+  }
+
+  async listSchedulesAsync(routineId: string): Promise<RoutineSchedule[]> {
+    if (this.useDb) {
+      return this.dbListSchedules(routineId);
+    }
+    return Promise.resolve(this.listSchedules(routineId));
   }
 }
 
