@@ -655,3 +655,80 @@ export class Orchestrator {
 }
 
 export const defaultOrchestrator = new Orchestrator();
+
+// ---------------------------------------------------------------------------
+// Phase 12: Emergency stop / kill switch cross-package coordination
+//
+// Global emergency stop state that all packages must check before performing
+// write operations. When activated, all new writes are rejected and existing
+// routines/devices are halted.
+// ---------------------------------------------------------------------------
+
+export interface EmergencyStopState {
+  active: boolean;
+  activatedAt: string | undefined;
+  activatedBy: string | undefined;
+  reason: string | undefined;
+}
+
+export class EmergencyStopManager {
+  private active = false;
+  private activatedAt: string | undefined;
+  private activatedBy: string | undefined;
+  private reason: string | undefined;
+  private readonly database: Database | undefined;
+
+  constructor(options: { database?: Database } = {}) {
+    this.database = options.database;
+  }
+
+  private get useDb(): boolean {
+    return this.database !== undefined;
+  }
+
+  /** Check if emergency stop is active. All write operations must call this first. */
+  isStopped(): boolean {
+    return this.active;
+  }
+
+  /** Get the current emergency stop state. */
+  getState(): EmergencyStopState {
+    return {
+      active: this.active,
+      activatedAt: this.activatedAt,
+      activatedBy: this.activatedBy,
+      reason: this.reason,
+    };
+  }
+
+  /** Activate emergency stop. Rejects all subsequent writes until cleared. */
+  activate(activatedBy: string, reason?: string): EmergencyStopState {
+    this.active = true;
+    this.activatedAt = new Date().toISOString();
+    this.activatedBy = activatedBy;
+    this.reason = reason ?? "Emergency stop activated";
+    return this.getState();
+  }
+
+  /** Clear emergency stop. Write operations resume normally. */
+  clear(_clearedBy: string): EmergencyStopState {
+    this.active = false;
+    this.activatedAt = undefined;
+    this.activatedBy = undefined;
+    this.reason = undefined;
+    return this.getState();
+  }
+
+  /** Middleware-style check: throws if emergency stop is active. */
+  requireNotStopped(): void {
+    if (this.active) {
+      throw new Error(
+        `Emergency stop is active (activated by ${this.activatedBy ?? "unknown"}${
+          this.reason ? `: ${this.reason}` : ""
+        }). All write operations are rejected.`
+      );
+    }
+  }
+}
+
+export const defaultEmergencyStop = new EmergencyStopManager();

@@ -355,9 +355,13 @@ export class AnalyticsEngine {
     metricId: string;
     periods: number;
     basis: string; // e.g. "linear_regression", "moving_average"
+    accountId?: AccountId;
   }): { metricId: string; periods: number; basis: string; points: Array<{ asOf: string; value: number; isForecast: boolean }>; assumption: string } {
     const metric = this.metrics.get(input.metricId);
     if (!metric) throw new Error(`Unknown metric: ${input.metricId}`);
+    if (input.accountId && metric.accountId && metric.accountId !== input.accountId) {
+      throw new Error(`Account mismatch for metric ${input.metricId}`);
+    }
     const values = this.values.get(input.metricId) ?? [];
     if (values.length === 0) {
       return {

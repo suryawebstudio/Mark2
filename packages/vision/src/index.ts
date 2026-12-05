@@ -60,6 +60,7 @@ export type CaptureSnapshotInput = z.infer<typeof CaptureSnapshotInputSchema>;
 export const AnalyzeImageInputSchema = z.object({
   snapshotId: z.string().uuid(),
   userId: z.string().uuid(),
+  accountId: z.string().uuid().optional(),
   remoteAuthorization: z.boolean().default(false),
 });
 export type AnalyzeImageInput = z.infer<typeof AnalyzeImageInputSchema>;
@@ -249,6 +250,9 @@ export class VisionService {
     }
     if (!snapshot) throw new Error(`Snapshot not found: ${input.snapshotId}`);
     if (snapshot.userId !== input.userId) throw new Error("Unauthorized snapshot access");
+    if (input.accountId && snapshot.accountId && snapshot.accountId !== input.accountId) {
+      throw new Error("Unauthorized snapshot access: account mismatch");
+    }
     // Remote image analysis requires separate authorization
     if (input.remoteAuthorization === false) {
       // local-first processing
@@ -290,23 +294,27 @@ export class VisionService {
     return mode;
   }
 
-  stopSecurityCheck(modeId: string): SecurityCheckMode | undefined {
+  stopSecurityCheck(modeId: string, userId: UserId, accountId?: AccountId): SecurityCheckMode | undefined {
     if (this.useDb) {
       throw new Error("stopSecurityCheck not available in DB mode; use stopSecurityCheckAsync");
     }
     const mode = this.securityModes.get(modeId);
     if (!mode) return undefined;
+    if (mode.userId !== userId) return undefined;
+    if (accountId && (!mode.accountId || mode.accountId !== accountId)) return undefined;
     mode.active = false;
     mode.stoppedAt = new Date().toISOString();
     this.securityModes.set(modeId, mode);
     return mode;
   }
 
-  async stopSecurityCheckAsync(modeId: string): Promise<SecurityCheckMode | undefined> {
+  async stopSecurityCheckAsync(modeId: string, userId: UserId, accountId?: AccountId): Promise<SecurityCheckMode | undefined> {
     if (this.useDb) {
       const all = await this.dbListSecurityChecks("");
       const mode = all.find((m) => m.id === modeId);
       if (!mode) return undefined;
+      if (mode.userId !== userId) return undefined;
+      if (accountId && (!mode.accountId || mode.accountId !== accountId)) return undefined;
       const updated: SecurityCheckMode = { ...mode, active: false, stoppedAt: new Date().toISOString() };
       if (this.database) {
         void this.database.query(
@@ -316,7 +324,7 @@ export class VisionService {
       }
       return updated;
     }
-    return this.stopSecurityCheck(modeId);
+    return this.stopSecurityCheck(modeId, userId, accountId);
   }
 
   getSecurityCheck(modeId: string): SecurityCheckMode | undefined {
@@ -405,18 +413,20 @@ export class VisionService {
     return this.recordSensorReading(input);
   }
 
-  listSensorReadings(deviceId: DeviceId): SensorReading[] {
+  listSensorReadings(deviceId: DeviceId, accountId?: AccountId): SensorReading[] {
     if (this.useDb) {
       return [];
     }
-    return this.sensorReadings.get(deviceId) ?? [];
+    const all = this.sensorReadings.get(deviceId) ?? [];
+    if (!accountId) return all;
+    return all.filter((r) => r.accountId === accountId);
   }
 
-  async listSensorReadingsAsync(deviceId: DeviceId): Promise<SensorReading[]> {
+  async listSensorReadingsAsync(deviceId: DeviceId, accountId?: AccountId): Promise<SensorReading[]> {
     if (this.useDb) {
       return this.dbListSensorReadings(deviceId);
     }
-    return Promise.resolve(this.listSensorReadings(deviceId));
+    return Promise.resolve(this.listSensorReadings(deviceId, accountId));
   }
 
   listSnapshots(userId: UserId, accountId?: AccountId): CameraSnapshot[] {
