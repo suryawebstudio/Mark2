@@ -93,7 +93,7 @@ export class ApprovalManager {
         request.content ?? null, JSON.stringify(request.attachments ?? []),
         request.amount ?? null, request.currency ?? null, request.policyDecisionHash ?? null,
         request.action, request.consequence, request.risk, request.idempotencyKey,
-        request.requestedAt, request.expiresAt, JSON.stringify(request.context),
+        request.requestedAt, request.expiresAt, JSON.stringify(request.context ?? {}),
       ],
     );
   }

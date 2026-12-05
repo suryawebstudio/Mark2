@@ -27,9 +27,3 @@ CREATE INDEX IF NOT EXISTS idx_approval_requests_tool_id ON approval_requests(to
 CREATE INDEX IF NOT EXISTS idx_approval_requests_consumed_at ON approval_requests(consumed_at);
 
 -- ======================================================================
--- Record migration
--- ======================================================================
-
-INSERT INTO schema_migrations (version, name)
-VALUES (12, 'approval_binding_columns')
-ON CONFLICT (version) DO NOTHING;

@@ -20,8 +20,3 @@ CREATE INDEX IF NOT EXISTS idx_integration_connections_account_id ON integration
 CREATE INDEX IF NOT EXISTS idx_integration_connections_provider ON integration_connections(provider);
 
 -- ======================================================================
--- Record migration
--- ======================================================================
-INSERT INTO schema_migrations (version, name)
-VALUES (6, 'integrations')
-ON CONFLICT (version) DO NOTHING;

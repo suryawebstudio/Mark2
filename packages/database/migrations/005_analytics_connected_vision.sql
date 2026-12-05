@@ -172,8 +172,3 @@ CREATE INDEX IF NOT EXISTS idx_vision_sensor_readings_device_id ON vision_sensor
 CREATE INDEX IF NOT EXISTS idx_vision_sensor_readings_account_id ON vision_sensor_readings(account_id);
 
 -- ======================================================================
--- Record migration
--- ======================================================================
-INSERT INTO schema_migrations (version, name)
-VALUES (5, 'analytics_connected_vision')
-ON CONFLICT (version) DO NOTHING;

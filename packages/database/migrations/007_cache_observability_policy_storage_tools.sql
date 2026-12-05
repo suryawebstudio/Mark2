@@ -144,8 +144,3 @@ CREATE INDEX IF NOT EXISTS idx_tool_executions_status ON tool_executions(status)
 CREATE INDEX IF NOT EXISTS idx_tool_executions_created_at ON tool_executions(created_at);
 
 -- ======================================================================
--- Record migration
--- ======================================================================
-INSERT INTO schema_migrations (version, name)
-VALUES (7, 'cache_observability_policy_storage_tools')
-ON CONFLICT (version) DO NOTHING;

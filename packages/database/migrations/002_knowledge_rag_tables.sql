@@ -41,8 +41,3 @@ CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_document_id ON knowledge_chunks(
 CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_account_id ON knowledge_chunks(account_id);
 
 -- ======================================================================
--- Record migration
--- ======================================================================
-INSERT INTO schema_migrations (version, name)
-VALUES (2, 'knowledge_rag_tables')
-ON CONFLICT (version) DO NOTHING;

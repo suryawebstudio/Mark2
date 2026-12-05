@@ -227,15 +227,15 @@ export class AuthService {
 
   private async dbCreateUser(user: User): Promise<void> {
     if (!this.database) return;
+    // Ensure the account exists first (users FK references accounts).
+    await this.database.query(
+      `INSERT INTO accounts (id, type) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`,
+      [user.accountId, user.accountType],
+    );
     await this.database.query(
       `INSERT INTO users (id, account_id, email, password_hash, account_type, created_at, updated_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7)`,
       [user.id, user.accountId, user.email, user.passwordHash, user.accountType, user.createdAt, user.updatedAt],
-    );
-    // Ensure the account exists.
-    await this.database.query(
-      `INSERT INTO accounts (id, type) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`,
-      [user.accountId, user.accountType],
     );
   }
 

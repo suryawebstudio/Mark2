@@ -16,8 +16,3 @@ CREATE INDEX IF NOT EXISTS idx_side_effect_locks_lock_key ON side_effect_locks(l
 CREATE INDEX IF NOT EXISTS idx_side_effect_locks_expires_at ON side_effect_locks(expires_at);
 
 -- ======================================================================
--- Record migration
--- ======================================================================
-INSERT INTO schema_migrations (version, name)
-VALUES (8, 'idempotency_columns')
-ON CONFLICT (version) DO NOTHING;

@@ -51,7 +51,7 @@ export class AuditLogger {
   private async dbLog(event: AuditEvent): Promise<void> {
     if (!this.database) return;
     await this.database.query(
-      `INSERT INTO audit_events (id, actor, account_id, resource, action, when, policy, tool, result)
+      `INSERT INTO audit_events (id, actor, account_id, resource, action, occurred_at, policy, tool, result)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
       [
         event.id,
@@ -59,7 +59,7 @@ export class AuditLogger {
         event.accountId ?? null,
         event.resource,
         event.action,
-        event.when,
+        event.occurred_at,
         event.policy ?? null,
         event.tool ?? null,
         event.result ? JSON.stringify(event.result) : null,
@@ -75,7 +75,7 @@ export class AuditLogger {
     action?: string;
   }): Promise<AuditEvent[]> {
     if (!this.database) return [];
-    let sql = `SELECT id, actor, account_id AS "accountId", resource, action, when, policy, tool, result
+    let sql = `SELECT id, actor, account_id AS "accountId", resource, action, occurred_at, policy, tool, result
                FROM audit_events`;
     const params: unknown[] = [];
     const conditions: string[] = [];
@@ -100,7 +100,7 @@ export class AuditLogger {
     if (conditions.length > 0) {
       sql += ` WHERE ${conditions.join(" AND ")}`;
     }
-    sql += ` ORDER BY when DESC`;
+    sql += ` ORDER BY occurred_at DESC`;
 
     const rows = await this.database.query<AuditEvent & {
       account_id?: string;
@@ -111,7 +111,7 @@ export class AuditLogger {
       accountId: r.accountId,
       resource: r.resource,
       action: r.action,
-      when: r.when,
+      occurred_at: r.occurred_at,
       policy: r.policy,
       tool: r.tool,
       result: r.result ? (typeof r.result === "string" ? JSON.parse(r.result) : r.result) : undefined,
@@ -122,7 +122,7 @@ export class AuditLogger {
   private async dbGet(id: string): Promise<AuditEvent | undefined> {
     if (!this.database) return undefined;
     const rows = await this.database.query<AuditEvent & { account_id?: string }>(
-      `SELECT id, actor, account_id AS "accountId", resource, action, when, policy, tool, result
+      `SELECT id, actor, account_id AS "accountId", resource, action, occurred_at, policy, tool, result
        FROM audit_events WHERE id = $1`,
       [id],
     );
@@ -134,7 +134,7 @@ export class AuditLogger {
       accountId: r.accountId,
       resource: r.resource,
       action: r.action,
-      when: r.when,
+      occurred_at: r.occurred_at,
       policy: r.policy,
       tool: r.tool,
       result: r.result ? (typeof r.result === "string" ? JSON.parse(r.result) : r.result) : undefined,
@@ -150,10 +150,10 @@ export class AuditLogger {
     return parseInt(rows[0]?.count ?? "0", 10);
   }
 
-  async log(event: Omit<AuditEvent, "id" | "when">): Promise<AuditEvent> {
+  async log(event: Omit<AuditEvent, "id" | "occurred_at">): Promise<AuditEvent> {
     const auditEvent: AuditEvent = {
       id: randomUUID(),
-      when: new Date().toISOString(),
+      occurred_at: new Date().toISOString(),
       ...event,
       result: event.result ? redact(event.result) : undefined,
     };
