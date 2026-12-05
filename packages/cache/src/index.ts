@@ -27,29 +27,79 @@ interface CacheEntry {
   expiresAt?: number;
 }
 
+function parseRedisPort(envValue: string | undefined): number | undefined {
+  if (envValue === undefined || envValue === "") return undefined;
+  const n = Number.parseInt(envValue, 10);
+  if (!Number.isFinite(n) || n < 1 || n > 65535) {
+    throw new Error(`Invalid MARK_REDIS_PORT: ${envValue}. Must be an integer between 1 and 65535.`);
+  }
+  return n;
+}
+
+function parseRedisDb(envValue: string | undefined): number | undefined {
+  if (envValue === undefined || envValue === "") return undefined;
+  const n = Number.parseInt(envValue, 10);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new Error(`Invalid MARK_REDIS_DB: ${envValue}. Must be a non-negative integer.`);
+  }
+  return n;
+}
+
 export class Cache {
   private redis: Redis;
   private memory = new Map<string, CacheEntry>();
   private readonly database: Database | undefined;
   private readonly defaultAccountId: AccountId | undefined;
+  private readonly redisAvailable: boolean;
 
   constructor(options: CacheOptions = {}) {
     this.database = options.database;
     this.defaultAccountId = options.defaultAccountId;
 
+    // Explicit port/db validation — never fall through NaN to ioredis.
+    const envPort = parseRedisPort(process.env.MARK_REDIS_PORT);
+    const envDb = parseRedisDb(process.env.MARK_REDIS_DB);
+
+    this.redisAvailable = options.host !== undefined || envPort !== undefined || process.env.MARK_REDIS_HOST !== undefined || process.env.MARK_REDIS_PORT !== undefined;
+
     this.redis = new Redis({
       host: options.host ?? process.env.MARK_REDIS_HOST ?? "localhost",
-      port: options.port ?? Number(process.env.MARK_REDIS_PORT) ?? 6379,
+      port: options.port ?? envPort ?? 6379,
       password: options.password ?? process.env.MARK_REDIS_PASSWORD,
-      db: options.db ?? Number(process.env.MARK_REDIS_DB) ?? 0,
-      lazyConnect: options.lazyConnect ?? false,
+      db: options.db ?? envDb ?? 0,
+      lazyConnect: true,
       maxRetriesPerRequest: options.maxRetriesPerRequest ?? 3,
       enableOfflineQueue: false,
+      retryStrategy: () => undefined,
     });
 
     this.redis.on("error", (err: Error) => {
       console.error("[cache] redis error:", err.message);
     });
+
+    this.redis.on("connect", () => {
+      // Redis is reachable.
+    });
+  }
+
+  /** Whether Redis was explicitly configured (not just defaulted to localhost). */
+  isRedisConfigured(): boolean {
+    return this.redisAvailable;
+  }
+
+  /** Whether the Redis connection is currently ready. */
+  get redisReady(): boolean {
+    return this.redis.status === "ready";
+  }
+
+  /** Check whether the Redis connection is currently healthy. */
+  async ping(): Promise<boolean> {
+    try {
+      const result = await this.redis.ping();
+      return result === "PONG";
+    } catch {
+      return false;
+    }
   }
 
   private get useDb(): boolean {
@@ -187,6 +237,15 @@ export class Cache {
     if (this.useDb) {
       return this.dbIncr(k);
     }
+    if (this.redis.status === "ready") {
+      // Atomic increment with TTL on first hit using a Redis pipeline.
+      const pipeline = this.redis.pipeline();
+      pipeline.incr(k);
+      pipeline.expire(k, 3600); // default TTL; rateLimitHit overrides on first hit
+      const results = await pipeline.exec();
+      const hits = Number(results?.[0]?.[1] ?? 0);
+      return hits;
+    }
     const entry = this.memory.get(k);
     const current = entry ? parseInt(entry.value, 10) || 0 : 0;
     const next = current + 1;
@@ -224,12 +283,17 @@ export class Cache {
   /** Returns { remaining, resetAt } after recording one hit. */
   async rateLimitHit(key: string, windowSeconds: number, maxHits: number, accountId?: AccountId) {
     const now = Math.floor(Date.now() / 1000);
-    const windowKey = `ratelimit:${this.accountKey(accountId, key)}:${Math.floor(now / windowSeconds)}`;
+    const windowIndex = Math.floor(now / windowSeconds);
+    const windowKey = `ratelimit:${this.accountKey(accountId, key)}:${windowIndex}`;
     const hits = await this.incr(windowKey, accountId);
-    await this.expire(windowKey, windowSeconds, accountId);
 
-    const resetAt =
-      (Math.floor(now / windowSeconds) + 1) * windowSeconds + windowSeconds;
+    // Set TTL only when this is the first hit in the window (atomic in Redis via SET NX EX).
+    if (hits === 1) {
+      await this.expire(windowKey, windowSeconds, accountId);
+    }
+
+    // resetAt is the start of the next window — windowSeconds is added exactly once.
+    const resetAt = (windowIndex + 1) * windowSeconds;
     const remaining = Math.max(0, maxHits - hits);
     return { hits, remaining, resetAt, limited: hits > maxHits };
   }
@@ -257,7 +321,9 @@ export class Cache {
 
   /** Close the Redis connection. Call on shutdown. */
   async close(): Promise<void> {
-    await this.redis.quit();
+    await this.redis.quit().catch(() => {
+      // Ignore errors during shutdown.
+    });
   }
 }
 
@@ -285,6 +351,7 @@ export interface IdempotencyRecord {
   createdAt: string;
   completedAt?: string;
   ttlSeconds: number;
+  payloadHash?: string; // normalized input hash for input validation
 }
 
 export class IdempotencyManager {
@@ -310,13 +377,23 @@ export class IdempotencyManager {
   }
 
   /** Register a new idempotency key as pending. Throws if already registered. */
-  async register(idempotencyKey: string, ttlSeconds?: number): Promise<void> {
+  async register(idempotencyKey: string, ttlSeconds?: number, payloadHash?: string): Promise<void> {
     const existing = await this.check(idempotencyKey);
+    let alreadyRegistered = false;
+    let existingStatus: IdempotencyStatus | undefined;
     if (existing) {
-      if (existing.status === "completed") {
+      alreadyRegistered = true;
+      existingStatus = existing.status;
+    }
+    if (alreadyRegistered) {
+      if (existingStatus === "completed") {
         throw new Error(`Idempotency key ${idempotencyKey} already completed`);
       }
       throw new Error(`Idempotency key ${idempotencyKey} already pending`);
+    }
+    // Reject same key with different input (payload hash mismatch).
+    if (payloadHash !== undefined && existing?.payloadHash !== undefined && existing.payloadHash !== payloadHash) {
+      throw new Error(`Idempotency key ${idempotencyKey} used with different input`);
     }
     const record: IdempotencyRecord = {
       key: idempotencyKey,
@@ -324,9 +401,10 @@ export class IdempotencyManager {
       result: null,
       createdAt: new Date().toISOString(),
       ttlSeconds: ttlSeconds ?? this.defaultTtlSeconds,
+      payloadHash,
     };
     this.records.set(this.recordKey(idempotencyKey), record);
-    void this.cache.setJson(this.recordKey(idempotencyKey), record, record.ttlSeconds);
+    await this.cache.setJson(this.recordKey(idempotencyKey), record, record.ttlSeconds);
   }
 
   /** Mark an idempotency key as completed with a result. */
@@ -342,7 +420,7 @@ export class IdempotencyManager {
       completedAt: new Date().toISOString(),
     };
     this.records.set(this.recordKey(idempotencyKey), record);
-    void this.cache.setJson(this.recordKey(idempotencyKey), record, existing.ttlSeconds);
+    await this.cache.setJson(this.recordKey(idempotencyKey), record, existing.ttlSeconds);
   }
 
   /** Mark an idempotency key as failed. */
@@ -358,7 +436,7 @@ export class IdempotencyManager {
       completedAt: new Date().toISOString(),
     };
     this.records.set(this.recordKey(idempotencyKey), record);
-    void this.cache.setJson(this.recordKey(idempotencyKey), record, existing.ttlSeconds);
+    await this.cache.setJson(this.recordKey(idempotencyKey), record, existing.ttlSeconds);
   }
 
   /** Check if a key is a duplicate (already seen, regardless of status). */

@@ -661,7 +661,9 @@ export const defaultOrchestrator = new Orchestrator();
 //
 // Global emergency stop state that all packages must check before performing
 // write operations. When activated, all new writes are rejected and existing
-// routines/devices are halted.
+// routines/devices are halted. State is durable in PostgreSQL and shared
+// across instances. Fail-closed: if state cannot be read, all writes are
+// rejected.
 // ---------------------------------------------------------------------------
 
 export interface EmergencyStopState {
@@ -670,6 +672,9 @@ export interface EmergencyStopState {
   activatedBy: string | undefined;
   reason: string | undefined;
 }
+
+// Fixed singleton UUID for the emergency stop state row.
+const EMERGENCY_STOP_SINGLETON_ID = "00000000-0000-0000-0000-000000000000";
 
 export class EmergencyStopManager {
   private active = false;
@@ -687,12 +692,53 @@ export class EmergencyStopManager {
   }
 
   /** Check if emergency stop is active. All write operations must call this first. */
-  isStopped(): boolean {
+  async isStopped(): Promise<boolean> {
+    if (this.useDb) {
+      try {
+        const db = this.database!;
+        const rows = await db.query<{ active: boolean }>(
+          `SELECT active FROM emergency_stop_state WHERE id = $1`,
+          [EMERGENCY_STOP_SINGLETON_ID],
+        );
+        if (rows.length === 0) {
+          // No state row — fail closed.
+          return true;
+        }
+        return rows[0]!.active === true;
+      } catch {
+        // Database error — fail closed.
+        return true;
+      }
+    }
     return this.active;
   }
 
   /** Get the current emergency stop state. */
-  getState(): EmergencyStopState {
+  async getState(): Promise<EmergencyStopState> {
+    if (this.useDb) {
+      try {
+        const db = this.database!;
+        const rows = await db.query<{
+          active: boolean; activated_at?: string; activated_by?: string; reason?: string;
+        }>(
+          `SELECT active, activated_at, activated_by, reason FROM emergency_stop_state WHERE id = $1`,
+          [EMERGENCY_STOP_SINGLETON_ID],
+        );
+        if (rows.length === 0) {
+          return { active: true, activatedAt: undefined, activatedBy: undefined, reason: undefined };
+        }
+        const r = rows[0]!;
+        return {
+          active: r.active === true,
+          activatedAt: r.activated_at,
+          activatedBy: r.activated_by,
+          reason: r.reason,
+        };
+      } catch {
+        // Fail closed on database error.
+        return { active: true, activatedAt: undefined, activatedBy: undefined, reason: undefined };
+      }
+    }
     return {
       active: this.active,
       activatedAt: this.activatedAt,
@@ -702,29 +748,62 @@ export class EmergencyStopManager {
   }
 
   /** Activate emergency stop. Rejects all subsequent writes until cleared. */
-  activate(activatedBy: string, reason?: string): EmergencyStopState {
+  async activate(activatedBy: string, reason?: string): Promise<EmergencyStopState> {
+    const now = new Date().toISOString();
+    if (this.useDb) {
+      const db = this.database!;
+      await db.query(
+        `INSERT INTO emergency_stop_state (id, active, activated_at, activated_by, reason, updated_at)
+         VALUES ($1, true, $2, $3, $4, $2)
+         ON CONFLICT (id) DO UPDATE SET active = true, activated_at = $2, activated_by = $3, reason = $4, updated_at = $2`,
+        [EMERGENCY_STOP_SINGLETON_ID, now, activatedBy, reason ?? "Emergency stop activated"],
+      );
+      return this.getState();
+    }
     this.active = true;
-    this.activatedAt = new Date().toISOString();
+    this.activatedAt = now;
     this.activatedBy = activatedBy;
     this.reason = reason ?? "Emergency stop activated";
-    return this.getState();
+    return this.getStateSync();
   }
 
-  /** Clear emergency stop. Write operations resume normally. */
-  clear(_clearedBy: string): EmergencyStopState {
+  /** Clear emergency stop. Only an authorized and verified operation may clear. */
+  async clear(clearedBy: string): Promise<EmergencyStopState> {
+    const now = new Date().toISOString();
+    if (this.useDb) {
+      const db = this.database!;
+      await db.query(
+        `INSERT INTO emergency_stop_state (id, active, activated_at, activated_by, reason, updated_at)
+         VALUES ($1, false, $2, $3, $4, $2)
+         ON CONFLICT (id) DO UPDATE SET active = false, activated_at = NULL, activated_by = NULL, reason = NULL, updated_at = $2`,
+        [EMERGENCY_STOP_SINGLETON_ID, now, clearedBy, "Emergency stop cleared"],
+      );
+      return this.getState();
+    }
     this.active = false;
     this.activatedAt = undefined;
     this.activatedBy = undefined;
     this.reason = undefined;
-    return this.getState();
+    return this.getStateSync();
+  }
+
+  /** Synchronous state for in-memory mode. */
+  private getStateSync(): EmergencyStopState {
+    return {
+      active: this.active,
+      activatedAt: this.activatedAt,
+      activatedBy: this.activatedBy,
+      reason: this.reason,
+    };
   }
 
   /** Middleware-style check: throws if emergency stop is active. */
-  requireNotStopped(): void {
-    if (this.active) {
+  async requireNotStopped(): Promise<void> {
+    if (await this.isStopped()) {
+      const state = await this.getState();
       throw new Error(
-        `Emergency stop is active (activated by ${this.activatedBy ?? "unknown"}${
-          this.reason ? `: ${this.reason}` : ""
+        `Emergency stop is active (activated by ${state.activatedBy ?? "unknown"}${
+          state.reason ? `: ${state.reason}` : ""
         }). All write operations are rejected.`
       );
     }

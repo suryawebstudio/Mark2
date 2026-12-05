@@ -1,9 +1,15 @@
 import express from "express";
 import cors from "cors";
+import { z } from "zod";
 import {
   type InterpretRequest,
+  parseDeviceId,
+  parseIntegrationId,
+  PlatformSchema,
 } from "../../../packages/schemas/src/index.ts";
-import type { AccountId, UserId } from "../../../packages/schemas/src/index.ts";
+import type { AccountId, ConversationId, UserId, DeviceId } from "../../../packages/schemas/src/index.ts";
+import { RoutineStepSchema } from "../../../packages/routines/src/index.ts";
+import { HealthCheckSchema } from "../../../packages/observability/src/index.ts";
 import { defaultOrchestrator } from "../../../packages/orchestrator/src/index.ts";
 import { defaultAuth } from "../../../packages/auth/src/index.ts";
 import { defaultRegistry } from "../../../packages/tools/src/index.ts";
@@ -20,7 +26,6 @@ import { defaultModelGateway } from "../../../packages/model-gateway/src/index.t
 import { defaultObservability } from "../../../packages/observability/src/index.ts";
 import { defaultEmergencyStop } from "../../../packages/orchestrator/src/index.ts";
 import { defaultIdempotency } from "../../../packages/cache/src/index.ts";
-import type { DeviceId } from "../../../packages/schemas/src/index.ts";
 import type { Session } from "../../../packages/auth/src/index.ts";
 
 // ---------------------------------------------------------------------------
@@ -56,6 +61,276 @@ const COOKIE_OPTIONS = {
 
 const ACCESS_TOKEN_COOKIE = "access_token";
 const CSRF_TOKEN_COOKIE = "csrf_token";
+
+
+// ---------------------------------------------------------------------------
+// Phase 8: Zod request-body validation schemas
+// Every API route validates incoming bodies against a server-defined Zod
+// schema. Caller-supplied risk/platform/user/account/confirmation claims are
+// never trusted; all metadata is derived server-side.
+// ---------------------------------------------------------------------------
+
+export const AuthRegisterSchema = z.object({
+  email: z.string().email(),
+  password: z.string().min(8),
+});
+
+export const AuthLoginSchema = z.object({
+  email: z.string().email(),
+  password: z.string(),
+  deviceId: z.string().uuid().optional(),
+  platform: z.string().optional(),
+});
+
+export const AuthCompletePairingSchema = z.object({
+  deviceId: z.string().uuid(),
+  pairingCode: z.string(),
+});
+
+export const AuthRevokeDeviceParamsSchema = z.object({
+  deviceId: z.string().uuid(),
+});
+
+export const ConversationSchema = z.object({
+  text: z.string().min(1),
+  conversationId: z.string().uuid().optional(),
+});
+
+export const IntegrationsConnectSchema = z.object({
+  provider: z.string().min(1),
+  redirectUri: z.string().url().optional(),
+});
+
+export const IntegrationsCompleteSchema = z.object({
+  provider: z.string().min(1),
+  state: z.string().min(1),
+  code: z.string().min(1),
+  codeVerifier: z.string().optional(),
+});
+
+export const IntegrationsExecuteSchema = z.object({
+  toolId: z.string().uuid(),
+  input: z.unknown().default({}),
+  idempotencyKey: z.string().uuid().optional(),
+});
+
+export const PolicyEvaluateSchema = z.object({
+  toolId: z.string().uuid(),
+  input: z.unknown().default({}),
+});
+
+export const KnowledgeIngestSchema = z.object({
+  source: z.string().min(1),
+  title: z.string().min(1),
+  content: z.string().min(1),
+  contentType: z.string().optional(),
+  accountId: z.string().uuid().optional(),
+});
+
+export const KnowledgeRetrieveSchema = z.object({
+  query: z.string().min(1),
+  limit: z.number().int().min(1).max(100).default(5),
+  accessScope: z.string().optional(),
+  accountId: z.string().uuid().optional(),
+});
+
+export const KnowledgeUpdateSchema = z.object({
+  title: z.string().min(1).optional(),
+  accessScope: z.string().optional(),
+  version: z.string().optional(),
+  owner: z.string().uuid().optional(),
+  contentType: z.string().optional(),
+});
+
+export const KnowledgeQueryAccountSchema = z.object({
+  accountId: z.string().uuid().optional(),
+});
+
+export const AnalyticsRegisterMetricSchema = z.object({
+  id: z.string().uuid(),
+  name: z.string().min(1),
+  formula: z.string().min(1),
+  unit: z.string().min(1),
+  currency: z.string().optional(),
+  timezone: z.string().default("UTC"),
+  fiscalPeriod: z.string().default("calendar_month"),
+  source: z.string().min(1),
+  owner: z.string().uuid().optional(),
+});
+
+export const AnalyticsRecordValueSchema = z.object({
+  value: z.number(),
+  asOf: z.string().datetime(),
+  dateRangeStart: z.string().datetime(),
+  dateRangeEnd: z.string().datetime(),
+  assumptions: z.array(z.string()).default([]),
+  isForecast: z.boolean().default(false),
+});
+
+export const AnalyticsQuerySchema = z.object({
+  metric: z.string().min(1),
+  dateRangeStart: z.string().datetime(),
+  dateRangeEnd: z.string().datetime(),
+});
+
+export const AnalyticsReportSchema = z.object({
+  title: z.string().min(1),
+  metrics: z.array(z.object({
+    metricId: z.string(),
+    dateRangeStart: z.string(),
+    dateRangeEnd: z.string(),
+    filters: z.record(z.string(), z.unknown()).optional(),
+  })),
+});
+
+export const AnalyticsForecastSchema = z.object({
+  metricId: z.string().uuid(),
+  periods: z.number().int().min(1).max(1000).default(5),
+  basis: z.string().default("last_value"),
+});
+
+export const RoutineCreateSchema = z.object({
+  name: z.string().min(1),
+  description: z.string().optional(),
+  steps: z.array(RoutineStepSchema).default([]),
+  dataSources: z.array(z.string()).default([]),
+  devices: z.array(z.string()).default([]),
+  accounts: z.array(z.string()).default([]),
+  recipients: z.array(z.string()).default([]),
+  timeWindow: z.string().optional(),
+  spendingLimit: z.string().optional(),
+  allowedSideEffects: z.array(z.string()).default([]),
+  confirmationPolicy: z.enum(["always", "never", "routine_only", "consequential"]).default("consequential"),
+  expiresAt: z.string().datetime().optional(),
+  reviewDate: z.string().datetime().optional(),
+});
+
+export const RoutineExecuteSchema = z.object({
+  idempotencyKey: z.string().uuid().optional(),
+});
+
+export const ApprovalCreateSchema = z.object({
+  actionId: z.string().uuid(),
+  action: z.string().min(1),
+  consequence: z.string().min(1),
+  risk: z.string().default("write"),
+  idempotencyKey: z.string().uuid(),
+  expiresAt: z.string().datetime().optional(),
+  context: z.unknown().default({}),
+});
+
+export const ApprovalDecideSchema = z.object({
+  decision: z.enum(["approved", "rejected", "escalated"]),
+  reason: z.string().optional(),
+});
+
+export const HandoffCreateSchema = z.object({
+  goal: z.string().min(1),
+  identityReferences: z.array(z.string()).default([]),
+  evidence: z.array(z.unknown()).default([]),
+  actionsAttempted: z.array(z.unknown()).default([]),
+  currentStatus: z.string().default("pending"),
+  missingInformation: z.array(z.string()).default([]),
+  reason: z.string().min(1),
+});
+
+export const HandoffTicketSchema = z.object({
+  handoffId: z.string().uuid(),
+  team: z.string().min(1),
+  summary: z.string().min(1),
+  priority: z.enum(["low", "medium", "high", "urgent"]).default("medium"),
+});
+
+export const VisionSnapshotSchema = z.object({
+  deviceId: z.string().uuid(),
+  purpose: z.string().min(1),
+});
+
+export const VisionAnalyzeSchema = z.object({
+  snapshotId: z.string().uuid(),
+  remoteAuthorization: z.boolean().default(false),
+});
+
+export const VisionSecurityCheckStartSchema = z.object({
+  deviceId: z.string().uuid(),
+  durationMinutes: z.number().int().min(1).max(10080).default(60),
+});
+
+export const VisionSensorSchema = z.object({
+  deviceId: z.string().uuid(),
+  sensorType: z.string().min(1),
+  value: z.unknown(),
+  unit: z.string().optional(),
+  thresholdBreach: z.boolean().default(false),
+});
+
+export const ConnectedRegisterDeviceSchema = z.object({
+  type: z.enum(["light", "thermostat", "lock", "alarm", "vehicle", "robot", "printer", "sensor", "camera"]),
+  platform: PlatformSchema,
+});
+
+export const ConnectedCommandSchema = z.object({
+  command: z.string().min(1),
+  parameters: z.unknown().default({}),
+});
+
+export const ObservabilityMetricSchema = z.object({
+  name: z.string().min(1),
+  value: z.number(),
+  labels: z.record(z.string(), z.string()).default({}),
+});
+
+export const ObservabilityLogSchema = z.object({
+  level: z.enum(["debug", "info", "warn", "error"]),
+  message: z.string().min(1),
+  service: z.string().min(1),
+  labels: z.record(z.string(), z.string()).default({}),
+});
+
+export const ObservabilityLogsQuerySchema = z.object({
+  level: z.enum(["debug", "info", "warn", "error"]).optional(),
+  service: z.string().optional(),
+});
+
+export const ObservabilityAlertSchema = z.object({
+  rule: z.string().min(1),
+  severity: z.enum(["info", "warning", "critical"]),
+  message: z.string().min(1),
+});
+
+export const ObservabilityHealthSchema = z.object({
+  service: z.string().min(1),
+  status: z.string().min(1),
+  latencyMs: z.number().int().min(0),
+  checks: z.array(z.unknown()).default([]),
+});
+
+// ---------------------------------------------------------------------------
+// Parse request body against a Zod schema. Returns null on invalid input
+// with no exception thrown (caller sends 400).
+// ---------------------------------------------------------------------------
+
+function parseBody<T>(req: express.Request, schema: z.ZodSchema<T>): T | null {
+  const result = schema.safeParse(req.body);
+  if (!result.success) {
+    return null;
+  }
+  return result.data;
+}
+
+// CORS allowlist — loaded from validated configuration.
+// No wildcard origin with credentials. Production origin required.
+function getCorsOrigin(): string[] {
+  const allowlist = process.env.MARK_CORS_ORIGINS ?? "";
+  return allowlist.split(",").map((o) => o.trim()).filter((o) => o.length > 0);
+}
+
+const corsOptions = {
+  origin: getCorsOrigin(),
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization", "X-CSRF-Token"],
+};
 
 // ---------------------------------------------------------------------------
 // Simple keyword-based interpreter (stand-in for the model layer).
@@ -214,12 +489,37 @@ async function enforceIdempotency(
   return { kind: "new", key };
 }
 
-function completeIdempotency(key: string, result: unknown): void {
-  void defaultIdempotency.complete(key, result);
+async function completeIdempotency(key: string, result: unknown): Promise<void> {
+  await defaultIdempotency.complete(key, result);
 }
 
-function failIdempotency(key: string, error: string): void {
-  void defaultIdempotency.fail(key, error);
+async function failIdempotency(key: string, error: string): Promise<void> {
+  await defaultIdempotency.fail(key, error);
+}
+
+async function enforceIdempotencyKey(key: string): Promise<IdempotencyOutcome> {
+  const existing = await defaultIdempotency.check(key);
+  if (existing) {
+    if (existing.status === "completed") {
+      return { kind: "duplicate", key, replayResult: existing.result };
+    }
+    if (existing.status === "pending") {
+      return { kind: "pending", key };
+    }
+  }
+  await defaultIdempotency.register(key);
+  return { kind: "new", key };
+}
+
+function computeInputHash(input: unknown): string {
+  const payload = JSON.stringify(input);
+  let hash = 0;
+  for (let i = 0; i < payload.length; i++) {
+    const char = payload.charCodeAt(i);
+    hash = (hash << 5) - hash + char;
+    hash = hash & hash;
+  }
+  return Math.abs(hash).toString(16).padStart(8, "0");
 }
 
 // ---------------------------------------------------------------------------
@@ -232,18 +532,23 @@ function failIdempotency(key: string, error: string): void {
 
 async function requireWriteConfirmation(
   ctx: { accountId: AccountId | undefined; session: { id: string } },
+  actionId: string,
   toolId: string,
   risk: string,
   actionDescription: string,
   idempotencyKey: string,
-): Promise<{ confirmed: boolean; confirmationCard?: any }> {
-  // Evaluate policy to determine if confirmation is required
+): Promise<{ confirmed: boolean; confirmationCard?: any; consumed?: boolean }> {
+  // Derive risk from server-side tool definition — never trust caller input.
+  const tool = defaultRegistry.get(toolId);
+  const serverRisk = tool ? tool.risk : "read";
+
+  // Evaluate policy using server-side risk.
   const policy = await defaultPolicy.evaluate({
     actor: ctx.session.id,
     accountId: ctx.accountId,
     toolId,
     input: {},
-    risk: risk as any,
+    risk: serverRisk,
     platform: "web",
   });
 
@@ -251,24 +556,47 @@ async function requireWriteConfirmation(
     return { confirmed: true };
   }
 
-  // Check if there's an approved approval for this action
-  const pending = defaultApprovals.listPending(ctx.session.id as UserId, ctx.accountId);
-  const approved = pending.find(
-    (p) => p.request.idempotencyKey === idempotencyKey && p.state === "approved",
-  );
-
-  if (approved) {
-    return { confirmed: true };
+  // Look up the exact approval record by action ID (not pending-only listing).
+  const approval = await defaultApprovals.getApprovalForActionAsync(actionId);
+  if (!approval) {
+    // No approval exists — return confirmation card for client to present.
+    return {
+      confirmed: false,
+      confirmationCard: {
+        actionId,
+        action: actionDescription,
+        account: ctx.accountId,
+        risk: serverRisk,
+        idempotencyKey,
+        required: true,
+      },
+    };
   }
 
-  // Return confirmation card for the client to present to the user
+  // If already consumed, reject replay.
+  if (approval.state === "consumed") {
+    return { confirmed: false, consumed: true };
+  }
+
+  // If not yet approved, not confirmed.
+  if (approval.state !== "approved") {
+    return { confirmed: false };
+  }
+
+  // Atomically consume the approval — only one consumer succeeds.
+  const consumed = await defaultApprovals.consumeApprovalAsync(actionId, ctx.session.id, ctx.accountId);
+  if (consumed) {
+    return { confirmed: true, consumed: true };
+  }
+
+  // Consumption failed (expired, wrong account, race) — require new approval.
   return {
     confirmed: false,
     confirmationCard: {
-      actionId: `confirm_${crypto.randomUUID()}`,
+      actionId,
       action: actionDescription,
       account: ctx.accountId,
-      risk,
+      risk: serverRisk,
       idempotencyKey,
       required: true,
     },
@@ -327,7 +655,7 @@ async function requireAuth(req: express.Request, res: express.Response, next: ex
 
 export function createApp() {
   const app = express();
-  app.use(cors({ credentials: true }));
+  app.use(cors(corsOptions));
   app.use(express.json());
 
   // ---------------------------------------------------------------------------
@@ -366,9 +694,9 @@ export function createApp() {
   // ---------------------------------------------------------------------------
 
   app.post("/v1/auth/login", async (req, res) => {
-    const { email, password, deviceId, platform } = req.body as {
-      email?: string; password?: string; deviceId?: string; platform?: string;
-    };
+    const body = parseBody(req, AuthLoginSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { email, password, deviceId, platform } = body;
     if (!email || !password || !deviceId) {
       return res.status(400).json({ error: "Missing email, password, or deviceId" });
     }
@@ -376,7 +704,7 @@ export function createApp() {
       const result = await defaultAuth.login({
         email,
         password,
-        deviceId: deviceId as any,
+        deviceId: parseDeviceId(deviceId),
         platform,
       });
       const maxAge = Math.floor((new Date(result.expiresAt).getTime() - Date.now()) / 1000);
@@ -485,11 +813,10 @@ export function createApp() {
   // Complete out-of-band pairing with a pairing code.
   app.post("/v1/auth/devices/pair", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { deviceId, pairingCode } = req.body as { deviceId?: string; pairingCode?: string };
-    if (!deviceId || !pairingCode) {
-      return res.status(400).json({ error: "Missing deviceId or pairingCode" });
-    }
-    const device = await defaultAuth.completePairing(deviceId as any, pairingCode);
+    const body = parseBody(req, AuthCompletePairingSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { deviceId, pairingCode } = body;
+    const device = await defaultAuth.completePairing(parseDeviceId(deviceId), pairingCode);
     if (!device) return res.status(400).json({ error: "Invalid or expired pairing code" });
     if (device.userId !== ctx.userId) {
       return res.status(403).json({ error: "Device does not belong to this user" });
@@ -507,13 +834,13 @@ export function createApp() {
   // Revoke a device (and all its sessions/refresh tokens).
   app.delete("/v1/auth/devices/:deviceId", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const deviceId = req.params.deviceId;
-    const device = await defaultAuth.getDevice(deviceId as any);
+    const deviceId = parseDeviceId(req.params.deviceId);
+    const device = await defaultAuth.getDevice(deviceId);
     if (!device) return res.status(404).json({ error: "Device not found" });
     if (device.userId !== ctx.userId) {
       return res.status(403).json({ error: "Device does not belong to this user" });
     }
-    await defaultAuth.revokeDevice(deviceId as any);
+    await defaultAuth.revokeDevice(deviceId);
     clearCookie(res, ACCESS_TOKEN_COOKIE);
     clearCookie(res, CSRF_TOKEN_COOKIE);
     return res.json({ revoked: true, deviceId });
@@ -529,8 +856,10 @@ export function createApp() {
   // ---------------------------------------------------------------------------
 
   app.post("/v1/conversation", requireAuth, async (req, res) => {
-    const { text, conversationId } = req.body as { text?: string; conversationId?: string };
     const ctx = req.authContext!;
+    const body = parseBody(req, ConversationSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { text, conversationId } = body;
     await defaultEmergencyStop.requireNotStopped();
 
     if (!text) return res.status(400).json({ error: "Missing text" });
@@ -551,21 +880,21 @@ export function createApp() {
       let targetConvId = conversationId;
       if (!targetConvId) {
         const conv = defaultOrchestrator.createConversation(ctx.userId, ctx.deviceId, "Conversation", accountId);
-        targetConvId = conv.id as any;
+        targetConvId = conv.id;
       }
 
-      defaultOrchestrator.appendMessage(targetConvId as any, "user", text);
+      defaultOrchestrator.appendMessage(targetConvId, "user", text);
 
-      const interpretation = interpret({ text, userId: ctx.userId, deviceId: ctx.deviceId, conversationId: targetConvId as any });
+      const interpretation = interpret({ text, userId: ctx.userId, deviceId: ctx.deviceId, conversationId: targetConvId as ConversationId });
       const { task, confirmationCard } = defaultOrchestrator.createTask({
         userId: ctx.userId,
         deviceId: ctx.deviceId,
-        conversationId: targetConvId as any,
+        conversationId: targetConvId,
         accountId,
         interpretation,
       });
 
-      defaultOrchestrator.appendMessage(targetConvId as any, "assistant", `I'll help with: ${task.goal}`);
+      defaultOrchestrator.appendMessage(targetConvId, "assistant", `I'll help with: ${task.goal}`);
 
       let stepResults: any[] = [];
       if (task.state === "executing" || task.state === "planned") {
@@ -584,10 +913,10 @@ export function createApp() {
         interpretation,
         stepResults,
       };
-      completeIdempotency(key, result);
+      await completeIdempotency(key, result);
       return res.json({ ...result, idempotencyKey: key });
     } catch (err: any) {
-      failIdempotency(key, err.message);
+      await failIdempotency(key, err.message);
       return res.status(400).json({ error: err.message });
     }
   });
@@ -679,44 +1008,44 @@ export function createApp() {
   // Start OAuth flow for a provider
   app.post("/v1/integrations/connect", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { provider, redirectUri } = req.body as { provider?: string; redirectUri?: string };
-    if (!provider) return res.status(400).json({ error: "Missing provider" });
+    const body = parseBody(req, IntegrationsConnectSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { provider, redirectUri } = body;
     const client = await defaultIntegrations.create({
       userId: ctx.userId,
       accountId: ctx.accountId,
-      integrationId: `int_${crypto.randomUUID()}` as any,
+      integrationId: parseIntegrationId(crypto.randomUUID()),
       provider,
       scopes: ["read_only"],
       baseUrl: `https://api.${provider}.com`,
     });
     const { authUrl, state, codeVerifier } = client.oauthStart(redirectUri ?? `${req.headers.origin ?? "http://localhost:5173"}/auth/callback`);
-    (globalThis as any).__mark_oauth_state ??= new Map();
-    (globalThis as any).__mark_oauth_state.set(state, { codeVerifier, userId: ctx.userId, provider });
+    defaultIntegrations.setOAuthState(state, codeVerifier, ctx.userId, provider);
     res.json({ authUrl, state, provider });
   });
 
   // Complete OAuth flow
   app.post("/v1/integrations/complete", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { provider, state, code, codeVerifier } = req.body as { provider?: string; state?: string; code?: string; codeVerifier?: string };
+    const body = parseBody(req, IntegrationsCompleteSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { provider, state, code, codeVerifier } = body;
     if (!provider || !state || !code) {
       return res.status(400).json({ error: "Missing provider, state, or code" });
     }
-    const store = (globalThis as any).__mark_oauth_state as Map<string, any>;
-    const entry = store.get(state);
+    const entry = defaultIntegrations.getAndDeleteOAuthState(state);
     if (!entry || entry.userId !== ctx.userId || entry.provider !== provider) {
       return res.status(400).json({ error: "Invalid OAuth state" });
     }
     const client = await defaultIntegrations.create({
       userId: ctx.userId,
       accountId: ctx.accountId,
-      integrationId: `int_${crypto.randomUUID()}` as any,
+      integrationId: parseIntegrationId(crypto.randomUUID()),
       provider,
       scopes: ["read_only"],
     });
     try {
       const result = await client.oauthComplete(code, state, codeVerifier ?? entry.codeVerifier);
-      store.delete(state);
       res.json({ connected: true, integration: result });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
@@ -739,52 +1068,95 @@ export function createApp() {
   app.post("/v1/integrations/execute", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     await defaultEmergencyStop.requireNotStopped();
-    const { toolId, input } = req.body as { toolId?: string; input?: unknown };
+    const body = parseBody(req, IntegrationsExecuteSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { toolId, input, idempotencyKey } = body;
     if (!toolId) return res.status(400).json({ error: "Missing toolId" });
     const tool = defaultRegistry.get(toolId);
     if (!tool) return res.status(404).json({ error: "Tool not found" });
-    const fullInput = { ...(input ?? {}), userId: ctx.userId, accountId: ctx.accountId, provider: (input as any)?.provider ?? "email" };
 
-    // Confirmation workflow: write-risk tools require explicit approval
-    if (tool.risk === "write") {
-      const idemKey = crypto.randomUUID();
+    // Require idempotency key for consequential operations.
+    const key = idempotencyKey ?? crypto.randomUUID();
+
+    // Idempotency: check for duplicate write.
+    const outcome = await enforceIdempotencyKey(key);
+    if (outcome.kind === "pending") {
+      return res.status(409).json({ error: `Idempotency key ${key} is already in progress` });
+    }
+    if (outcome.kind === "duplicate") {
+      return res.json({ replayed: true, idempotencyKey: key, result: outcome.replayResult });
+    }
+
+    const fullInput = { ...(input ?? {}), userId: ctx.userId, accountId: ctx.accountId };
+
+    // Confirmation workflow: write-risk tools require explicit approval.
+    const needsConfirmation = tool.risk === "write" || tool.risk === "confirm";
+    if (needsConfirmation) {
+      const actionId = `act_${crypto.randomUUID()}`;
       const confirm = await requireWriteConfirmation(
         ctx,
+        actionId,
         toolId,
         tool.risk,
         tool.name,
-        idemKey,
+        key,
       );
       if (!confirm.confirmed) {
+        // If no approval exists yet, create a pending one bound to the exact action.
+        if (!confirm.consumed) {
+          await defaultApprovals.createAsync({
+            actionId,
+            actor: ctx.session.id,
+            accountId: ctx.accountId,
+            sessionId: ctx.session.id,
+            toolId,
+            inputHash: computeInputHash(fullInput),
+            action: tool.name,
+            consequence: `Execute ${tool.name}`,
+            risk: tool.risk,
+            idempotencyKey: key,
+            requestedAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+            context: {},
+          });
+        }
         return res.status(409).json({
           error: "Confirmation required",
           confirmationCard: confirm.confirmationCard,
         });
       }
-      (fullInput as { idempotencyKey?: string }).idempotencyKey = idemKey;
     }
 
     try {
       const result = await defaultRegistry.execute(toolId, fullInput);
-      res.json({ toolId, result });
+      await completeIdempotency(key, { toolId, result });
+      return res.json({ toolId, result, idempotencyKey: key });
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      await failIdempotency(key, err.message);
+      return res.status(400).json({ error: err.message });
     }
   });
 
   // Policy decision preview
   app.post("/v1/policy/evaluate", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { toolId, input, risk, platform } = req.body as {
-      toolId?: string; input?: unknown; risk?: string; platform?: string;
-    };
+    const body = parseBody(req, PolicyEvaluateSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { toolId, input } = body;
+    if (!toolId) return res.status(400).json({ error: "Missing toolId" });
+
+    // Load tool definition server-side — derive risk and platform from it.
+    // Caller-provided risk and platform are ignored.
+    const tool = defaultRegistry.get(toolId);
+    if (!tool) return res.status(404).json({ error: "Tool not found" });
+
     const decision = await defaultPolicy.evaluate({
       actor: ctx.session.id,
       accountId: ctx.accountId,
-      toolId: toolId ?? "unknown",
+      toolId,
       input: input ?? {},
-      risk: (risk ?? "read") as any,
-      platform: (platform ?? "web") as any,
+      risk: tool.risk,
+      platform: tool.platforms[0] ?? "web",
     });
     res.json(decision);
   });
@@ -795,10 +1167,9 @@ export function createApp() {
   app.post("/v1/knowledge/ingest", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     await defaultEmergencyStop.requireNotStopped();
-    const { source, title, content, contentType, accountId: bodyAccountId } = req.body as {
-      source?: string; title?: string; content?: string; contentType?: string;
-      accountId?: string;
-    };
+    const body = parseBody(req, KnowledgeIngestSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { source, title, content, contentType, accountId: bodyAccountId } = body;
     if (!source || !content) return res.status(400).json({ error: "Missing source or content" });
 
     const outcome = await enforceIdempotency(req, res);
@@ -821,19 +1192,19 @@ export function createApp() {
         contentType: contentType ?? "text",
       });
       const result = { document };
-      completeIdempotency(key, result);
+      await completeIdempotency(key, result);
       return res.json({ ...result, idempotencyKey: key });
     } catch (err: any) {
-      failIdempotency(key, err.message);
+      await failIdempotency(key, err.message);
       return res.status(400).json({ error: err.message });
     }
   });
 
   app.post("/v1/knowledge/retrieve", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { query, limit, accessScope, accountId: bodyAccountId } = req.body as {
-      query?: string; limit?: number; accessScope?: string; accountId?: string;
-    };
+    const body = parseBody(req, KnowledgeRetrieveSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { query, limit, accessScope, accountId: bodyAccountId } = body;
     if (!query) return res.status(400).json({ error: "Missing query" });
     try {
       const accountId = enforceAccountId(ctx, bodyAccountId);
@@ -872,16 +1243,16 @@ export function createApp() {
     const ctx = _req.authContext!;
     const { accountId: queryAccountId } = _req.query as { accountId?: string };
     const accountId = enforceAccountId(ctx, queryAccountId);
-    const { title, accessScope, version, owner, contentType } = _req.body as {
-      title?: string; accessScope?: string; version?: string; owner?: string; contentType?: string;
-    };
+    const body = parseBody(_req, KnowledgeUpdateSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { title, accessScope, version, owner, contentType } = body;
     const updates: Record<string, unknown> = {};
     if (title !== undefined) updates.title = title;
     if (accessScope !== undefined) updates.accessScope = accessScope;
     if (version !== undefined) updates.version = version;
     if (owner !== undefined) updates.owner = owner;
     if (contentType !== undefined) updates.contentType = contentType;
-    const document = await defaultKnowledge.updateDocument(_req.params.id, updates as any, ctx.userId, accountId);
+    const document = await defaultKnowledge.updateDocument(_req.params.id, updates, ctx.userId, accountId);
     if (!document) return res.status(404).json({ error: "Document not found or access denied" });
     res.json({ document });
   });
@@ -901,10 +1272,9 @@ export function createApp() {
   app.post("/v1/analytics/metrics", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     await defaultEmergencyStop.requireNotStopped();
-    const { id, name, formula, unit, currency, timezone, fiscalPeriod, source, owner } = req.body as {
-      id?: string; name?: string; formula?: string; unit?: string; currency?: string;
-      timezone?: string; fiscalPeriod?: string; source?: string; owner?: string;
-    };
+    const body = parseBody(req, AnalyticsRegisterMetricSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { id, name, formula, unit, currency, timezone, fiscalPeriod, source, owner } = body;
     if (!id || !name || !formula || !unit || !source) {
       return res.status(400).json({ error: "Missing metric fields" });
     }
@@ -920,7 +1290,7 @@ export function createApp() {
 
     try {
       await defaultAnalytics.registerMetric({
-        id: id as any,
+        id,
         userId: ctx.userId,
         accountId: ctx.accountId,
         name,
@@ -930,29 +1300,28 @@ export function createApp() {
         timezone: timezone ?? "UTC",
         fiscalPeriod: fiscalPeriod ?? "calendar_month",
         source,
-        owner: (owner ?? ctx.userId) as any,
+        owner: owner ?? ctx.userId,
       });
       const result = { registered: true, metric: { id, name, formula, unit, source } };
-      completeIdempotency(key, result);
+      await completeIdempotency(key, result);
       return res.json({ ...result, idempotencyKey: key });
     } catch (err: any) {
-      failIdempotency(key, err.message);
+      await failIdempotency(key, err.message);
       return res.status(400).json({ error: err.message });
     }
   });
 
   app.post("/v1/analytics/metrics/:id/value", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { value, asOf, dateRangeStart, dateRangeEnd, assumptions, isForecast } = req.body as {
-      value?: number; asOf?: string; dateRangeStart?: string; dateRangeEnd?: string;
-      assumptions?: string[]; isForecast?: boolean;
-    };
+    const body = parseBody(req, AnalyticsRecordValueSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { value, asOf, dateRangeStart, dateRangeEnd, assumptions, isForecast } = body;
     if (value === undefined || !asOf || !dateRangeStart || !dateRangeEnd) {
       return res.status(400).json({ error: "Missing value fields" });
     }
     await defaultAnalytics.recordValue({
       id: crypto.randomUUID(),
-      metricId: req.params.id as any,
+      metricId: req.params.id,
       value,
       asOf,
       dateRangeStart,
@@ -996,7 +1365,9 @@ export function createApp() {
 
   app.post("/v1/analytics/report", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { title, metrics } = req.body as { title?: string; metrics?: any[] };
+    const body = parseBody(req, AnalyticsReportSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { title, metrics } = body;
     if (!title || !metrics) return res.status(400).json({ error: "Missing title or metrics" });
     try {
       const report = await defaultAnalytics.buildReport({ userId: ctx.userId, accountId: ctx.accountId, title, metrics });
@@ -1008,7 +1379,9 @@ export function createApp() {
 
   app.post("/v1/analytics/forecast", requireAuth, (req, res) => {
     const ctx = req.authContext!;
-    const { metricId, periods, basis } = req.body as { metricId?: string; periods?: number; basis?: string };
+    const body = parseBody(req, AnalyticsForecastSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { metricId, periods, basis } = body;
     if (!metricId) return res.status(400).json({ error: "Missing metricId" });
     try {
       const forecast = defaultAnalytics.forecast({ metricId, periods: periods ?? 5, basis: basis ?? "last_value", accountId: ctx.accountId });
@@ -1023,7 +1396,8 @@ export function createApp() {
   // ---------------------------------------------------------------------------
   app.post("/v1/routines", requireAuth, (req, res) => {
     const ctx = req.authContext!;
-    const input = req.body as any;
+    const input = parseBody(req, RoutineCreateSchema);
+    if (!input) return res.status(400).json({ error: "Invalid request body" });
     if (!input.name) return res.status(400).json({ error: "Missing routine name" });
     try {
       const routine = defaultRoutines.createRoutine({
@@ -1083,7 +1457,9 @@ export function createApp() {
   app.post("/v1/routines/:id/execute", requireAuth, async (_req, res) => {
     const ctx = _req.authContext!;
     await defaultEmergencyStop.requireNotStopped();
-    const { idempotencyKey } = _req.body as { idempotencyKey?: string };
+    const body = parseBody(_req, RoutineExecuteSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { idempotencyKey } = body;
     try {
       const out = await defaultRoutines.executeRoutine(_req.params.id, ctx.userId, { idempotencyKey, accountId: ctx.accountId });
       res.json(out);
@@ -1103,15 +1479,14 @@ export function createApp() {
   // ---------------------------------------------------------------------------
   app.post("/v1/approvals", requireAuth, (req, res) => {
     const ctx = req.authContext!;
-    const { actionId, action, consequence, risk, idempotencyKey, expiresAt, context } = req.body as {
-      actionId?: string; action?: string; consequence?: string; risk?: string;
-      idempotencyKey?: string; expiresAt?: string; context?: any;
-    };
+    const body = parseBody(req, ApprovalCreateSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { actionId, action, consequence, risk, idempotencyKey, expiresAt, context } = body;
     if (!actionId || !action || !idempotencyKey) {
       return res.status(400).json({ error: "Missing actionId, action, or idempotencyKey" });
     }
     const request = defaultApprovals.create({
-      actionId: actionId as any,
+      actionId,
       actor: ctx.session.id,
       accountId: ctx.accountId,
       action,
@@ -1133,7 +1508,9 @@ export function createApp() {
 
   app.post("/v1/approvals/:actionId/decide", requireAuth, (req, res) => {
     const ctx = req.authContext!;
-    const { decision, reason } = req.body as { decision?: string; reason?: string };
+    const body = parseBody(req, ApprovalDecideSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { decision, reason } = body;
     if (!decision) return res.status(400).json({ error: "Missing decision" });
     try {
       let result;
@@ -1152,7 +1529,8 @@ export function createApp() {
   // ---------------------------------------------------------------------------
   app.post("/v1/handoff", requireAuth, (req, res) => {
     const ctx = req.authContext!;
-    const input = req.body as any;
+    const input = parseBody(req, HandoffCreateSchema);
+    if (!input) return res.status(400).json({ error: "Invalid request body" });
     if (!input.goal || !input.reason) {
       return res.status(400).json({ error: "Missing goal or reason" });
     }
@@ -1188,9 +1566,9 @@ export function createApp() {
 
   app.post("/v1/handoff/ticket", requireAuth, (req, res) => {
     const ctx = req.authContext!;
-    const { handoffId, team, summary, priority } = req.body as {
-      handoffId?: string; team?: string; summary?: string; priority?: string;
-    };
+    const body = parseBody(req, HandoffTicketSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { handoffId, team, summary, priority } = body;
     if (!handoffId || !team || !summary) {
       return res.status(400).json({ error: "Missing handoffId, team, or summary" });
     }
@@ -1201,7 +1579,7 @@ export function createApp() {
         accountId: ctx.accountId,
         team,
         summary,
-        priority: (priority ?? "medium") as any,
+        priority,
       });
       res.json({ ticket });
     } catch (err: any) {
@@ -1220,13 +1598,15 @@ export function createApp() {
   // ---------------------------------------------------------------------------
   app.post("/v1/vision/snapshot", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { deviceId, purpose } = req.body as { deviceId?: string; purpose?: string };
+    const body = parseBody(req, VisionSnapshotSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { deviceId, purpose } = body;
     if (!deviceId || !purpose) return res.status(400).json({ error: "Missing deviceId or purpose" });
     try {
       const snapshot = await defaultVision.captureSnapshot({
         userId: ctx.userId,
         accountId: ctx.accountId,
-        deviceId: deviceId as any,
+        deviceId,
         purpose,
       });
       res.json({ snapshot });
@@ -1237,9 +1617,9 @@ export function createApp() {
 
   app.post("/v1/vision/analyze", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { snapshotId, remoteAuthorization } = req.body as {
-      snapshotId?: string; remoteAuthorization?: boolean;
-    };
+    const body = parseBody(req, VisionAnalyzeSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { snapshotId, remoteAuthorization } = body;
     if (!snapshotId) return res.status(400).json({ error: "Missing snapshotId" });
     try {
       const result = await defaultVision.analyzeImage({
@@ -1256,13 +1636,15 @@ export function createApp() {
 
   app.post("/v1/vision/security-check/start", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { deviceId, durationMinutes } = req.body as { deviceId?: string; durationMinutes?: number };
+    const body = parseBody(req, VisionSecurityCheckStartSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { deviceId, durationMinutes } = body;
     if (!deviceId) return res.status(400).json({ error: "Missing deviceId" });
     try {
       const mode = await defaultVision.startSecurityCheck({
         userId: ctx.userId,
         accountId: ctx.accountId,
-        deviceId: deviceId as any,
+        deviceId: parseDeviceId(deviceId),
         durationMinutes,
       });
       res.json({ mode });
@@ -1286,13 +1668,13 @@ export function createApp() {
 
   app.post("/v1/vision/sensor", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { deviceId, sensorType, value, unit, thresholdBreach } = req.body as {
-      deviceId?: string; sensorType?: string; value?: any; unit?: string; thresholdBreach?: boolean;
-    };
+    const body = parseBody(req, VisionSensorSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { deviceId, sensorType, value, unit, thresholdBreach } = body;
     if (!deviceId || !sensorType) return res.status(400).json({ error: "Missing deviceId or sensorType" });
     try {
       const reading = await defaultVision.recordSensorReading({
-        deviceId: deviceId as any,
+        deviceId: parseDeviceId(deviceId),
         accountId: ctx.accountId,
         sensorType,
         value,
@@ -1307,7 +1689,7 @@ export function createApp() {
 
   app.get("/v1/vision/sensors/:deviceId", requireAuth, async (_req, res) => {
     const ctx = _req.authContext!;
-    const readings = await defaultVision.listSensorReadings(_req.params.deviceId as any, ctx.accountId);
+    const readings = await defaultVision.listSensorReadings(parseDeviceId(_req.params.deviceId), ctx.accountId);
     res.json({ readings });
   });
 
@@ -1316,14 +1698,16 @@ export function createApp() {
   // ---------------------------------------------------------------------------
   app.post("/v1/connected/devices", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { type, platform } = req.body as { type?: string; platform?: string };
+    const body = parseBody(req, ConnectedRegisterDeviceSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { type, platform } = body;
     if (!type || !platform) return res.status(400).json({ error: "Missing type or platform" });
     try {
       const device = await defaultConnected.registerDevice({
         userId: ctx.userId,
         accountId: ctx.accountId,
-        type: type as any,
-        platform: platform as any,
+        type,
+        platform,
       });
       res.json({ device });
     } catch (err: any) {
@@ -1340,31 +1724,64 @@ export function createApp() {
   app.post("/v1/connected/devices/:deviceId/command", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     await defaultEmergencyStop.requireNotStopped();
-    const { command, parameters, risk } = req.body as {
-      command?: string; parameters?: any; risk?: string;
-    };
+    const body = parseBody(req, ConnectedCommandSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { command, parameters } = body;
     if (!command) return res.status(400).json({ error: "Missing command" });
 
-    const outcome = await enforceIdempotency(req, res);
+    // Load device server-side to verify ownership and derive risk.
+    const device = await defaultConnected.getDeviceAsync(req.params.deviceId);
+    if (!device) return res.status(404).json({ error: "Device not found" });
+    if (device.userId !== ctx.userId) return res.status(403).json({ error: "Device does not belong to this user" });
+    if (ctx.accountId && device.accountId && device.accountId !== ctx.accountId) {
+      return res.status(403).json({ error: "Device account mismatch" });
+    }
+
+    const key = crypto.randomUUID();
+
+    // Idempotency: check for duplicate write.
+    const outcome = await enforceIdempotencyKey(key);
     if (outcome.kind === "pending") {
-      return res.status(409).json({ error: `Idempotency key ${outcome.key} is already in progress` });
+      return res.status(409).json({ error: `Idempotency key ${key} is already in progress` });
     }
     if (outcome.kind === "duplicate") {
-      return res.json({ replayed: true, idempotencyKey: outcome.key, result: outcome.replayResult });
+      return res.json({ replayed: true, idempotencyKey: key, result: outcome.replayResult });
     }
-    const key = outcome.key;
 
-    // Confirmation workflow: consequential/hazardous device commands require approval
-    const commandRisk = (risk ?? "reversible") as any;
-    if (commandRisk === "consequential" || commandRisk === "hazardous") {
+    // Derive risk server-side from device type — never trust caller input.
+    const hazardousTypes = ["lock", "alarm", "vehicle", "robot"];
+    const serverRisk = hazardousTypes.includes(device.type) ? "hazardous" : "reversible";
+
+    // Confirmation workflow: hazardous device commands require approval.
+    if (serverRisk === "hazardous") {
+      const actionId = `device_${req.params.deviceId}_${crypto.randomUUID()}`;
       const confirm = await requireWriteConfirmation(
         ctx,
+        actionId,
         `device:${req.params.deviceId}`,
-        commandRisk,
+        serverRisk,
         `Device command: ${command}`,
         key,
       );
       if (!confirm.confirmed) {
+        if (!confirm.consumed) {
+          await defaultApprovals.createAsync({
+            actionId,
+            actor: ctx.session.id,
+            accountId: ctx.accountId,
+            sessionId: ctx.session.id,
+            deviceId: req.params.deviceId,
+            toolId: `device:${req.params.deviceId}`,
+            inputHash: computeInputHash({ command, parameters }),
+            action: `Device command: ${command}`,
+            consequence: `Execute ${command} on ${device.type}`,
+            risk: serverRisk,
+            idempotencyKey: key,
+            requestedAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+            context: {},
+          });
+        }
         return res.status(409).json({
           error: "Confirmation required",
           confirmationCard: confirm.confirmationCard,
@@ -1379,13 +1796,13 @@ export function createApp() {
         accountId: ctx.accountId,
         command,
         parameters,
-        risk: commandRisk,
+        risk: serverRisk,
       });
       const resultOut = { command: result };
-      completeIdempotency(key, resultOut);
+      await completeIdempotency(key, resultOut);
       return res.json({ ...resultOut, idempotencyKey: key });
     } catch (err: any) {
-      failIdempotency(key, err.message);
+      await failIdempotency(key, err.message);
       return res.status(400).json({ error: err.message });
     }
   });
@@ -1414,9 +1831,11 @@ export function createApp() {
   // ---------------------------------------------------------------------------
   app.post("/v1/observability/metrics", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { name, value, labels } = req.body as { name?: string; value?: number; labels?: any };
+    const body = parseBody(req, ObservabilityMetricSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { name, value, labels } = body;
     if (!name || value === undefined) return res.status(400).json({ error: "Missing name or value" });
-    await defaultObservability.recordMetric(name, value, labels ?? {}, ctx.accountId);
+    await defaultObservability.recordMetric(name, value, labels, ctx.accountId);
     res.json({ recorded: true });
   });
 
@@ -1429,37 +1848,30 @@ export function createApp() {
 
   app.post("/v1/observability/logs", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { level, message, service, labels } = req.body as {
-      level?: string; message?: string; service?: string; labels?: any;
-    };
+    const body = parseBody(req, ObservabilityLogSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { level, message, service, labels } = body;
     if (!level || !message || !service) return res.status(400).json({ error: "Missing fields" });
-    await defaultObservability.log(level as any, message, service, labels ?? {}, ctx.accountId);
+    await defaultObservability.log(level, message, service, labels, ctx.accountId);
     res.json({ logged: true });
   });
 
   app.get("/v1/observability/logs", requireAuth, (req, res) => {
     const ctx = req.authContext!;
     const { level, service } = req.query as { level?: string; service?: string };
-    const logs = defaultObservability.getLogs(level as any, service, ctx.accountId);
+    const logs = defaultObservability.getLogs(level as ("error" | "debug" | "info" | "warn" | "fatal") | undefined, service, ctx.accountId);
     res.json({ logs });
   });
 
   app.post("/v1/observability/health", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { service, status, latencyMs, checks } = req.body as {
-      service?: string; status?: string; latencyMs?: number; checks?: any[];
-    };
+    const body = parseBody(req, HealthCheckSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { service, status, latencyMs } = body;
     if (!service || !status || latencyMs === undefined) {
       return res.status(400).json({ error: "Missing health fields" });
     }
-    const health: any = {
-      service,
-      status,
-      latencyMs,
-      checks: checks ?? [],
-      accountId: ctx.accountId,
-      timestamp: new Date().toISOString(),
-    };
+    const health = { ...body, accountId: ctx.accountId, timestamp: new Date().toISOString() };
     await defaultObservability.setHealth(service, health, ctx.accountId);
     res.json({ health });
   });
@@ -1472,9 +1884,10 @@ export function createApp() {
 
   app.post("/v1/observability/alerts", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const { rule, severity, message } = req.body as { rule?: string; severity?: string; message?: string };
-    if (!rule || !severity || !message) return res.status(400).json({ error: "Missing alert fields" });
-    const alert = await defaultObservability.triggerAlert(rule, severity as any, message, ctx.accountId);
+    const body = parseBody(req, ObservabilityAlertSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    const { rule, severity, message } = body;
+    const alert = await defaultObservability.triggerAlert(rule, severity, message, ctx.accountId);
     res.json({ alert });
   });
 
