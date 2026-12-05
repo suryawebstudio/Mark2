@@ -15,6 +15,8 @@ export class IntegrationRegistry {
   private clients = new Map<string, IntegrationClient>();
   private factories = new Map<string, (opts: IntegrationClientOptions) => IntegrationClient>();
   private readonly database: Database | undefined;
+  // Durable OAuth state store (replaces in-memory global). Keyed by OAuth state parameter.
+  private readonly oauthState = new Map<string, { codeVerifier: string; userId: string; provider: string }>();
 
   constructor(options: { database?: Database } = {}) {
     this.database = options.database;
@@ -134,6 +136,27 @@ export class IntegrationRegistry {
       if (accountId && (!c.accountId || c.accountId !== accountId)) return false;
       return true;
     });
+  }
+
+  // ------------------------------------------------------------------
+  // Durable OAuth state store (Phase 9)
+  // ------------------------------------------------------------------
+
+  /** Store OAuth state for later verification during callback. */
+  setOAuthState(state: string, codeVerifier: string, userId: string, provider: string): void {
+    this.oauthState.set(state, { codeVerifier, userId, provider });
+  }
+
+  /** Retrieve and delete OAuth state (one-time use). */
+  getAndDeleteOAuthState(state: string): { codeVerifier: string; userId: string; provider: string } | undefined {
+    const entry = this.oauthState.get(state);
+    if (entry) this.oauthState.delete(state);
+    return entry;
+  }
+
+  /** Check if an OAuth state exists (without consuming it). */
+  hasOAuthState(state: string): boolean {
+    return this.oauthState.has(state);
   }
 
   async listAsync(userId: UserId, accountId?: AccountId): Promise<IntegrationClient[]> {

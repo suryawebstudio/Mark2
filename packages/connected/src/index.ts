@@ -20,6 +20,9 @@ export const SmartDeviceSchema = z.object({
   online: z.boolean().default(true),
   hardwareLocked: z.boolean().default(false),
   emergencyStop: z.boolean().default(false),
+  // Independent lock causes. A device is hardwareLocked if ANY cause is active.
+  // Causes: emergency-stop, device-fault, maintenance, policy, physical-interlock.
+  lockCauses: z.record(z.string(), z.boolean()).default({}),
   visibleState: z.boolean().default(true),
   lastUpdated: z.string().datetime(),
 });
@@ -83,13 +86,13 @@ export class ConnectedEnvironmentsService {
     if (!this.database) return;
     await this.database.query(
       `INSERT INTO connected_devices (id, user_id, account_id, type, platform, state,
-               online, hardware_locked, emergency_stop, visible_state, last_updated)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+               online, hardware_locked, emergency_stop, visible_state, last_updated, lock_causes)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
       [
         device.id, device.userId, device.accountId ?? null, device.type,
         device.platform, JSON.stringify(device.state), device.online,
         device.hardwareLocked, device.emergencyStop, device.visibleState,
-        device.lastUpdated,
+        device.lastUpdated, JSON.stringify(device.lockCauses),
       ],
     );
   }
@@ -116,7 +119,7 @@ export class ConnectedEnvironmentsService {
     let sql = `SELECT id, user_id AS "userId", account_id AS "accountId", type, platform,
                      state, online, hardware_locked AS "hardwareLocked",
                      emergency_stop AS "emergencyStop", visible_state AS "visibleState",
-                     last_updated AS "lastUpdated"
+                     last_updated AS "lastUpdated", lock_causes AS "lockCauses"
                FROM connected_devices WHERE user_id = $1`;
     const params: unknown[] = [userId];
     if (accountId) {
@@ -137,6 +140,7 @@ export class ConnectedEnvironmentsService {
       online: r.online,
       hardwareLocked: r.hardwareLocked,
       emergencyStop: r.emergencyStop,
+      lockCauses: typeof r.lockCauses === "string" ? JSON.parse(r.lockCauses) : (r.lockCauses ?? {}),
       visibleState: r.visibleState,
       lastUpdated: r.lastUpdated,
     }));
@@ -183,6 +187,7 @@ export class ConnectedEnvironmentsService {
       online: true,
       hardwareLocked: input.type === "lock" || input.type === "alarm" || input.type === "vehicle",
       emergencyStop: false,
+      lockCauses: {},
       visibleState: true,
       lastUpdated: new Date().toISOString(),
     };
@@ -236,12 +241,22 @@ export class ConnectedEnvironmentsService {
     if (device.userId !== input.userId) throw new Error("Unauthorized device access");
     if (!device.online) throw new Error(`Device ${device.id} is offline`);
 
-    const hazardous = input.risk === "hazardous";
-    const requiresConfirmation = input.risk === "consequential" || input.risk === "hazardous";
+    // Emergency stop blocks all commands.
+    if (device.emergencyStop) {
+      throw new Error(`Device ${device.id} is in emergency stop state`);
+    }
 
-    // Hardware-enforced limits for dangerous device types
-    const hardwareEnforced = hazardous ||
+    // Derive risk server-side from device type — never trust caller input.
+    const hazardousTypes = ["lock", "alarm", "vehicle", "robot"];
+    const serverRisk = hazardousTypes.includes(device.type) ? "hazardous" : "reversible";
+    const requiresConfirmation = serverRisk === "hazardous";
+
+    // Hardware-enforced limits for dangerous device types.
+    const hardwareEnforced = serverRisk === "hazardous" ||
       ["lock", "alarm", "vehicle", "robot"].includes(device.type);
+
+    // Report truthful status: sandbox_simulated when no real provider is connected.
+    const commandResult = { status: "sandbox_simulated", deviceType: device.type };
 
     const command: DeviceCommand = {
       id: crypto.randomUUID(),
@@ -250,15 +265,15 @@ export class ConnectedEnvironmentsService {
       accountId: input.accountId ?? device.accountId,
       command: input.command,
       parameters: input.parameters,
-      risk: input.risk,
+      risk: serverRisk,
       requiresConfirmation,
       executedAt: new Date().toISOString(),
-      result: { status: "executed", deviceType: device.type },
+      result: commandResult,
       hardwareEnforced,
     };
 
-    // Update device state for safe/reversible commands
-    if (!hazardous) {
+    // Update device state for safe/reversible commands.
+    if (serverRisk !== "hazardous") {
       device.state = { ...(device.state as Record<string, unknown>), lastCommand: input.command, lastCommandAt: command.executedAt };
       device.lastUpdated = new Date().toISOString();
       if (this.useDb) {
@@ -282,18 +297,26 @@ export class ConnectedEnvironmentsService {
   }
 
   // Emergency stop - always available, AI cannot disable (spec section 13/15).
+  // Sets the emergency-stop lock cause independently of other lock causes.
   async emergencyStop(deviceId: string, userId: UserId, accountId?: AccountId): Promise<SmartDevice | undefined> {
     if (this.useDb) {
-      // DB mode: load device and update via SQL
       const all = await this.dbListDevices("");
       const device = all.find((d) => d.id === deviceId);
       if (!device || device.userId !== userId) return undefined;
       if (accountId && (!device.accountId || device.accountId !== accountId)) return undefined;
-      const updated: SmartDevice = { ...device, emergencyStop: true, hardwareLocked: true, lastUpdated: new Date().toISOString() };
+      const lockCauses = { ...(device.lockCauses as Record<string, boolean>), "emergency-stop": true };
+      const hardwareLocked = Object.values(lockCauses).some((v) => v === true);
+      const updated: SmartDevice = {
+        ...device,
+        emergencyStop: true,
+        hardwareLocked,
+        lockCauses,
+        lastUpdated: new Date().toISOString(),
+      };
       if (this.database) {
         await this.database.query(
-          `UPDATE connected_devices SET emergency_stop = true, hardware_locked = true, last_updated = $2 WHERE id = $1`,
-          [deviceId, updated.lastUpdated],
+          `UPDATE connected_devices SET emergency_stop = true, hardware_locked = $2, lock_causes = $3, last_updated = $4 WHERE id = $1`,
+          [deviceId, hardwareLocked, JSON.stringify(lockCauses), updated.lastUpdated],
         );
       }
       return updated;
@@ -301,24 +324,39 @@ export class ConnectedEnvironmentsService {
     const device = this.devices.get(deviceId);
     if (!device || device.userId !== userId) return undefined;
     if (accountId && (!device.accountId || device.accountId !== accountId)) return undefined;
+    const lockCauses = { ...(device.lockCauses as Record<string, boolean>), "emergency-stop": true };
+    const hardwareLocked = Object.values(lockCauses).some((v) => v === true);
     device.emergencyStop = true;
-    device.hardwareLocked = true;
+    device.hardwareLocked = hardwareLocked;
+    device.lockCauses = lockCauses;
     device.lastUpdated = new Date().toISOString();
     this.devices.set(deviceId, device);
     return device;
   }
 
+  // Clear emergency stop — only clears the emergency-stop lock cause.
+  // Does NOT blindly clear hardwareLocked: other causes (device fault,
+  // maintenance, policy, physical interlock) may still hold the lock.
   async clearEmergencyStop(deviceId: string, userId: UserId, accountId?: AccountId): Promise<SmartDevice | undefined> {
     if (this.useDb) {
       const all = await this.dbListDevices("");
       const device = all.find((d) => d.id === deviceId);
       if (!device || device.userId !== userId) return undefined;
       if (accountId && (!device.accountId || device.accountId !== accountId)) return undefined;
-      const updated: SmartDevice = { ...device, emergencyStop: false, hardwareLocked: false, lastUpdated: new Date().toISOString() };
+      const lockCauses = { ...(device.lockCauses as Record<string, boolean>) };
+      delete lockCauses["emergency-stop"];
+      const hardwareLocked = Object.values(lockCauses).some((v) => v === true);
+      const updated: SmartDevice = {
+        ...device,
+        emergencyStop: false,
+        hardwareLocked,
+        lockCauses,
+        lastUpdated: new Date().toISOString(),
+      };
       if (this.database) {
         await this.database.query(
-          `UPDATE connected_devices SET emergency_stop = false, hardware_locked = false, last_updated = $2 WHERE id = $1`,
-          [deviceId, updated.lastUpdated],
+          `UPDATE connected_devices SET emergency_stop = false, hardware_locked = $2, lock_causes = $3, last_updated = $4 WHERE id = $1`,
+          [deviceId, hardwareLocked, JSON.stringify(lockCauses), updated.lastUpdated],
         );
       }
       return updated;
@@ -326,8 +364,12 @@ export class ConnectedEnvironmentsService {
     const device = this.devices.get(deviceId);
     if (!device || device.userId !== userId) return undefined;
     if (accountId && (!device.accountId || device.accountId !== accountId)) return undefined;
+    const lockCauses = { ...(device.lockCauses as Record<string, boolean>) };
+    delete lockCauses["emergency-stop"];
+    const hardwareLocked = Object.values(lockCauses).some((v) => v === true);
     device.emergencyStop = false;
-    device.hardwareLocked = false;
+    device.hardwareLocked = hardwareLocked;
+    device.lockCauses = lockCauses;
     device.lastUpdated = new Date().toISOString();
     this.devices.set(deviceId, device);
     return device;

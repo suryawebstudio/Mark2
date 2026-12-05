@@ -13,6 +13,19 @@ export const ApprovalRequestSchema = z.object({
   actionId: z.string().uuid(),
   actor: z.string(),
   accountId: z.string().uuid().optional(), // tenant boundary for isolation
+  sessionId: z.string().optional(), // session binding
+  deviceId: z.string().optional(), // device binding
+  taskId: z.string().optional(), // task/execution binding
+  toolId: z.string().optional(), // tool binding
+  toolVersion: z.string().optional(), // immutable tool version
+  inputHash: z.string().optional(), // normalized input hash
+  recipient: z.string().optional(), // exact recipient
+  destination: z.string().optional(), // exact destination
+  content: z.string().optional(), // exact content
+  attachments: z.array(z.string()).optional(), // exact attachments
+  amount: z.string().optional(), // exact amount
+  currency: z.string().optional(), // exact currency
+  policyDecisionHash: z.string().optional(), // policy decision hash
   action: z.string(),
   consequence: z.string(),
   risk: z.string(),
@@ -33,7 +46,7 @@ export const ApprovalDecisionSchema = z.object({
 });
 export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
 
-export const ApprovalStateSchema = z.enum(["pending", "approved", "rejected", "expired", "escalated"]);
+export const ApprovalStateSchema = z.enum(["pending", "approved", "rejected", "expired", "escalated", "consumed"]);
 export type ApprovalState = z.infer<typeof ApprovalStateSchema>;
 
 // ---------------------------------------------------------------------------
@@ -46,7 +59,7 @@ export interface ApprovalOptions {
 }
 
 export class ApprovalManager {
-  private requests = new Map<string, { request: ApprovalRequest; state: ApprovalState; decision?: ApprovalDecision }>();
+  private requests = new Map<string, { request: ApprovalRequest; state: ApprovalState; decision?: ApprovalDecision; consumedAt?: string; consumedBy?: string }>();
   private readonly database: Database | undefined;
   private readonly auditLogger: AuditLogger | undefined;
 
@@ -66,13 +79,21 @@ export class ApprovalManager {
   private async dbCreateRequest(request: ApprovalRequest): Promise<void> {
     if (!this.database) return;
     await this.database.query(
-      `INSERT INTO approval_requests (action_id, actor, account_id, action, consequence,
-               risk, idempotency_key, requested_at, expires_at, context, state)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+      `INSERT INTO approval_requests (action_id, actor, account_id, session_id, device_id,
+                 task_id, tool_id, tool_version, input_hash, recipient, destination,
+                 content, attachments, amount, currency, policy_decision_hash,
+                 action, consequence, risk, idempotency_key, requested_at, expires_at, context, state)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+                $17, $18, $19, $20, $21, $22, $23, 'pending')`,
       [
-        request.actionId, request.actor, request.accountId ?? null, request.action,
-        request.consequence, request.risk, request.idempotencyKey, request.requestedAt,
-        request.expiresAt, JSON.stringify(request.context), "pending",
+        request.actionId, request.actor, request.accountId ?? null,
+        request.sessionId ?? null, request.deviceId ?? null,
+        request.taskId ?? null, request.toolId ?? null, request.toolVersion ?? null,
+        request.inputHash ?? null, request.recipient ?? null, request.destination ?? null,
+        request.content ?? null, JSON.stringify(request.attachments ?? []),
+        request.amount ?? null, request.currency ?? null, request.policyDecisionHash ?? null,
+        request.action, request.consequence, request.risk, request.idempotencyKey,
+        request.requestedAt, request.expiresAt, JSON.stringify(request.context),
       ],
     );
   }
@@ -80,11 +101,19 @@ export class ApprovalManager {
   private async dbGetRequest(actionId: string): Promise<{ request: ApprovalRequest; state: ApprovalState; decision?: ApprovalDecision } | null> {
     if (!this.database) return null;
     const rows = await this.database.query<{
-      actionId: string; actor: string; accountId?: string; action: string;
-      consequence: string; risk: string; idempotencyKey: string;
+      actionId: string; actor: string; accountId?: string; sessionId?: string; deviceId?: string;
+      taskId?: string; toolId?: string; toolVersion?: string; inputHash?: string;
+      recipient?: string; destination?: string; content?: string; attachments?: unknown;
+      amount?: string; currency?: string; policyDecisionHash?: string;
+      action: string; consequence: string; risk: string; idempotencyKey: string;
       requestedAt: string; expiresAt: string; context: unknown; state: string;
     }>(
-      `SELECT action_id AS "actionId", actor, account_id AS "accountId", action, consequence,
+      `SELECT action_id AS "actionId", actor, account_id AS "accountId", session_id AS "sessionId",
+                 device_id AS "deviceId", task_id AS "taskId", tool_id AS "toolId",
+                 tool_version AS "toolVersion", input_hash AS "inputHash", recipient,
+                 destination, content, attachments, amount, currency,
+                 policy_decision_hash AS "policyDecisionHash",
+                 action, consequence,
                risk, idempotency_key AS "idempotencyKey", requested_at AS "requestedAt",
                expires_at AS "expiresAt", context, state
        FROM approval_requests WHERE action_id = $1`,
@@ -97,6 +126,19 @@ export class ApprovalManager {
         actionId: r.actionId,
         actor: r.actor,
         accountId: r.accountId,
+        sessionId: r.sessionId,
+        deviceId: r.deviceId,
+        taskId: r.taskId,
+        toolId: r.toolId,
+        toolVersion: r.toolVersion,
+        inputHash: r.inputHash,
+        recipient: r.recipient,
+        destination: r.destination,
+        content: r.content,
+        attachments: typeof r.attachments === "string" ? JSON.parse(r.attachments) : (r.attachments ?? []),
+        amount: r.amount,
+        currency: r.currency,
+        policyDecisionHash: r.policyDecisionHash,
         action: r.action,
         consequence: r.consequence,
         risk: r.risk,
@@ -122,6 +164,48 @@ export class ApprovalManager {
         [decision.id, actionId, decision.decision, decision.decidedBy, decision.decidedAt, decision.reason ?? null],
       );
     }
+  }
+
+  private async dbConsumeApproval(actionId: string, accountId: AccountId | null, actor: string): Promise<{ request: ApprovalRequest; state: ApprovalState; consumedAt: string; consumedBy: string } | null> {
+    if (!this.database) return null;
+    const rows = await this.database.query<{
+      actionId: string; actor: string; accountId?: string; action: string;
+      consequence: string; risk: string; idempotencyKey: string;
+      requestedAt: string; expiresAt: string; context: unknown; state: string;
+      consumedAt: string; consumedBy: string;
+    }>(
+      `UPDATE approval_requests
+       SET state = 'consumed', consumed_at = NOW(), consumed_by = $3
+       WHERE action_id = $1
+         AND account_id = $2
+         AND state = 'approved'
+         AND expires_at > NOW()
+         AND consumed_at IS NULL
+       RETURNING action_id AS "actionId", actor, account_id AS "accountId", action, consequence,
+                risk, idempotency_key AS "idempotencyKey", requested_at AS "requestedAt",
+                expires_at AS "expiresAt", context, state, consumed_at AS "consumedAt",
+                consumed_by AS "consumedBy"`,
+      [actionId, accountId, actor],
+    );
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return {
+      request: {
+        actionId: r.actionId,
+        actor: r.actor,
+        accountId: r.accountId,
+        action: r.action,
+        consequence: r.consequence,
+        risk: r.risk,
+        idempotencyKey: r.idempotencyKey,
+        requestedAt: r.requestedAt,
+        expiresAt: r.expiresAt,
+        context: typeof r.context === "string" ? JSON.parse(r.context) : r.context,
+      },
+      state: r.state as ApprovalState,
+      consumedAt: r.consumedAt,
+      consumedBy: r.consumedBy,
+    };
   }
 
   private async dbListPending(userId?: UserId, accountId?: AccountId): Promise<Array<{ request: ApprovalRequest; state: ApprovalState }>> {
@@ -380,6 +464,187 @@ export class ApprovalManager {
       });
     }
     return decision;
+  }
+
+  // ------------------------------------------------------------------
+  // Get a specific approval by action ID (not pending-only listing).
+  // ------------------------------------------------------------------
+
+  getApprovalForAction(actionId: string): { request: ApprovalRequest; state: ApprovalState; decision?: ApprovalDecision; consumedAt?: string; consumedBy?: string } | undefined {
+    if (this.useDb) {
+      return undefined;
+    }
+    return this.requests.get(actionId);
+  }
+
+  async getApprovalForActionAsync(actionId: string): Promise<{ request: ApprovalRequest; state: ApprovalState; decision?: ApprovalDecision; consumedAt?: string; consumedBy?: string } | undefined> {
+    if (this.useDb) {
+      const entry = await this.dbGetRequest(actionId);
+      if (!entry) return undefined;
+      return {
+        ...entry,
+        consumedAt: undefined, // DB entries don't track consumption in memory
+        consumedBy: undefined,
+      };
+    }
+    return this.getApprovalForAction(actionId);
+  }
+
+  // ------------------------------------------------------------------
+  // Atomically consume an approved approval. Only one consumer succeeds.
+  // Equivalent SQL: UPDATE approval_requests SET state='consumed',
+  // consumed_at=NOW(), consumed_by=$3 WHERE action_id=$1 AND account_id=$2
+  //   AND state='approved' AND expires_at > NOW() AND consumed_at IS NULL
+  // RETURNING *;
+  // ------------------------------------------------------------------
+
+  consumeApproval(actionId: string, actor: string, accountId?: AccountId): { request: ApprovalRequest; state: ApprovalState; decision?: ApprovalDecision; consumedAt?: string; consumedBy?: string } | undefined {
+    if (this.useDb) {
+      return undefined;
+    }
+    const entry = this.requests.get(actionId);
+    if (!entry) return undefined;
+    // Atomic check-and-consume: must be approved, not expired, not already consumed.
+    if (entry.state !== "approved") return undefined;
+    if (entry.request.expiresAt < new Date().toISOString()) {
+      entry.state = "expired";
+      this.requests.set(actionId, entry);
+      return undefined;
+    }
+    if (entry.consumedAt) return undefined; // already consumed
+    if (accountId && (!entry.request.accountId || entry.request.accountId !== accountId)) return undefined;
+
+    const now = new Date().toISOString();
+    entry.state = "consumed";
+    entry.consumedAt = now;
+    entry.consumedBy = actor;
+    this.requests.set(actionId, entry);
+
+    if (this.auditLogger) {
+      void this.auditLogger.log({
+        actor,
+        accountId: entry.request.accountId as AccountId | undefined,
+        resource: `approval:${actionId}`,
+        action: "consume",
+        result: { ok: true, action: entry.request.action },
+      });
+    }
+    return entry;
+  }
+
+  async consumeApprovalAsync(actionId: string, actor: string, accountId?: AccountId): Promise<{ request: ApprovalRequest; state: ApprovalState; decision?: ApprovalDecision; consumedAt?: string; consumedBy?: string } | undefined> {
+    if (this.useDb) {
+      // Atomic conditional update in PostgreSQL.
+      const db = this.database!;
+      const rows = await db.query<{
+        actionId: string; actor: string; accountId?: string; action: string;
+        consequence: string; risk: string; idempotencyKey: string;
+        requestedAt: string; expiresAt: string; context: unknown; state: string;
+        consumedAt: string; consumedBy: string;
+      }>(
+        `UPDATE approval_requests
+         SET state = 'consumed', consumed_at = NOW(), consumed_by = $3
+         WHERE action_id = $1
+           AND account_id = $2
+           AND state = 'approved'
+           AND expires_at > NOW()
+           AND consumed_at IS NULL
+         RETURNING action_id AS "actionId", actor, account_id AS "accountId", action, consequence,
+                  risk, idempotency_key AS "idempotencyKey", requested_at AS "requestedAt",
+                  expires_at AS "expiresAt", context, state, consumed_at AS "consumedAt",
+                  consumed_by AS "consumedBy"`,
+        [actionId, accountId ?? null, actor],
+      );
+      if (rows.length === 0) return undefined;
+      const r = rows[0]!;
+      return {
+        request: {
+          actionId: r.actionId,
+          actor: r.actor,
+          accountId: r.accountId,
+          action: r.action,
+          consequence: r.consequence,
+          risk: r.risk,
+          idempotencyKey: r.idempotencyKey,
+          requestedAt: r.requestedAt,
+          expiresAt: r.expiresAt,
+          context: typeof r.context === "string" ? JSON.parse(r.context) : r.context,
+        },
+        state: r.state as ApprovalState,
+        consumedAt: r.consumedAt,
+        consumedBy: r.consumedBy,
+      };
+    }
+    return this.consumeApproval(actionId, actor, accountId);
+  }
+
+  // ------------------------------------------------------------------
+  // Revoke an approval (only pending or approved can be revoked).
+  // ------------------------------------------------------------------
+
+  revokeApproval(actionId: string, actor: string, accountId?: AccountId): boolean {
+    if (this.useDb) {
+      return false;
+    }
+    const entry = this.requests.get(actionId);
+    if (!entry) return false;
+    if (entry.state !== "pending" && entry.state !== "approved") return false;
+    if (accountId && (!entry.request.accountId || entry.request.accountId !== accountId)) return false;
+
+    entry.state = "rejected";
+    entry.decision = {
+      id: crypto.randomUUID(),
+      actionId,
+      decision: "rejected",
+      decidedBy: actor,
+      decidedAt: new Date().toISOString(),
+      reason: "revoked",
+    };
+    this.requests.set(actionId, entry);
+    return true;
+  }
+
+  async revokeApprovalAsync(actionId: string, actor: string, accountId?: AccountId): Promise<boolean> {
+    if (this.useDb) {
+      const db = this.database!;
+      const result = await db.query(
+        `UPDATE approval_requests SET state = 'rejected'
+         WHERE action_id = $1
+           AND account_id = $2
+           AND (state = 'pending' OR state = 'approved')
+         RETURNING action_id`,
+        [actionId, accountId ?? null],
+      );
+      return result.length > 0;
+    }
+    return this.revokeApproval(actionId, actor, accountId);
+  }
+
+  // ------------------------------------------------------------------
+  // Expire a single approval by action ID.
+  // ------------------------------------------------------------------
+
+  expireApproval(actionId: string): boolean {
+    if (this.useDb) {
+      return false;
+    }
+    const entry = this.requests.get(actionId);
+    if (!entry) return false;
+    if (entry.state !== "pending") return false;
+    if (entry.request.expiresAt < new Date().toISOString()) {
+      entry.state = "expired";
+      this.requests.set(actionId, entry);
+      return true;
+    }
+    return false;
+  }
+
+  async expireApprovalAsync(actionId: string): Promise<boolean> {
+    if (this.useDb) {
+      // DB expiry handled by SQL WHERE expires_at > NOW() in listPendingAsync.
+      return false;
+    }
+    return this.expireApproval(actionId);
   }
 
   listPending(userId?: UserId, accountId?: AccountId): Array<{ request: ApprovalRequest; state: ApprovalState }> {
