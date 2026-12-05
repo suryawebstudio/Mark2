@@ -222,14 +222,25 @@ export class ObservabilityService {
   }
 
   // Record a metric (e.g. task completion, tool success rate).
-  recordMetric(name: string, value: number, labels: Record<string, string> = {}, accountId?: AccountId): void {
+  async recordMetric(name: string, value: number, labels: Record<string, string> = {}, accountId?: AccountId): Promise<void> {
     const point: MetricPoint = { name, value, labels, accountId, timestamp: new Date().toISOString() };
     if (this.useDb) {
-      void this.dbRecordMetric(point);
+      // DB write must succeed; metric is not valid until persisted.
+      await this.dbRecordMetric(point);
     } else {
       this.metrics.push(point);
       if (this.metrics.length > this.maxPoints) this.metrics.shift();
     }
+  }
+
+  async getMetricsAsync(name?: string, accountId?: AccountId): Promise<MetricPoint[]> {
+    if (this.useDb) {
+      return this.dbListMetrics(name, accountId);
+    }
+    let result = [...this.metrics];
+    if (name) result = result.filter((m) => m.name === name);
+    if (accountId) result = result.filter((m) => m.accountId && m.accountId === accountId);
+    return Promise.resolve(result);
   }
 
   getMetrics(name?: string, accountId?: AccountId): MetricPoint[] {
@@ -242,15 +253,8 @@ export class ObservabilityService {
     return result;
   }
 
-  async getMetricsAsync(name?: string, accountId?: AccountId): Promise<MetricPoint[]> {
-    if (this.useDb) {
-      return this.dbListMetrics(name, accountId);
-    }
-    return Promise.resolve(this.getMetrics(name, accountId));
-  }
-
   // Privacy-minimized log: redact sensitive fields.
-  log(level: LogEntry["level"], message: string, service: string, labels: Record<string, string> = {}, accountId?: AccountId): void {
+  async log(level: LogEntry["level"], message: string, service: string, labels: Record<string, string> = {}, accountId?: AccountId): Promise<void> {
     const entry: LogEntry = {
       level,
       message: this.redact(message),
@@ -261,11 +265,23 @@ export class ObservabilityService {
       timestamp: new Date().toISOString(),
     };
     if (this.useDb) {
-      void this.dbRecordLog(entry);
+      // DB write must succeed; log entry is not valid until persisted.
+      await this.dbRecordLog(entry);
     } else {
       this.logs.push(entry);
       if (this.logs.length > this.maxLogs) this.logs.shift();
     }
+  }
+
+  async getLogsAsync(level?: LogEntry["level"], service?: string, accountId?: AccountId): Promise<LogEntry[]> {
+    if (this.useDb) {
+      return this.dbListLogs(level, service, accountId);
+    }
+    let result = [...this.logs];
+    if (level) result = result.filter((l) => l.level === level);
+    if (service) result = result.filter((l) => l.service === service);
+    if (accountId) result = result.filter((l) => l.accountId && l.accountId === accountId);
+    return Promise.resolve(result);
   }
 
   getLogs(level?: LogEntry["level"], service?: string, accountId?: AccountId): LogEntry[] {
@@ -277,13 +293,6 @@ export class ObservabilityService {
     if (service) result = result.filter((l) => l.service === service);
     if (accountId) result = result.filter((l) => l.accountId && l.accountId === accountId);
     return result;
-  }
-
-  async getLogsAsync(level?: LogEntry["level"], service?: string, accountId?: AccountId): Promise<LogEntry[]> {
-    if (this.useDb) {
-      return this.dbListLogs(level, service, accountId);
-    }
-    return Promise.resolve(this.getLogs(level, service, accountId));
   }
 
   private redact(text: string): string {
@@ -299,13 +308,25 @@ export class ObservabilityService {
   }
 
   // Health check registration
-  setHealth(service: string, health: HealthCheck, accountId?: AccountId): void {
+  async setHealth(service: string, health: HealthCheck, accountId?: AccountId): Promise<void> {
     const entry: HealthCheck = { ...health, accountId };
     if (this.useDb) {
-      void this.dbSetHealth(entry);
+      // DB write must succeed; health entry is not valid until persisted.
+      await this.dbSetHealth(entry);
     } else {
       this.health.set(service, entry);
     }
+  }
+
+  async getHealthAsync(service: string, accountId?: AccountId): Promise<HealthCheck | undefined> {
+    if (this.useDb) {
+      const all = await this.dbListHealth(accountId);
+      return all.find((h) => h.service === service);
+    }
+    const h = this.health.get(service);
+    if (!h) return undefined;
+    if (accountId && (!h.accountId || h.accountId !== accountId)) return undefined;
+    return h;
   }
 
   getHealth(service: string, accountId?: AccountId): HealthCheck | undefined {
@@ -318,12 +339,14 @@ export class ObservabilityService {
     return h;
   }
 
-  async getHealthAsync(service: string, accountId?: AccountId): Promise<HealthCheck | undefined> {
+  async listHealthAsync(accountId?: AccountId): Promise<HealthCheck[]> {
     if (this.useDb) {
-      const all = await this.dbListHealth(accountId);
-      return all.find((h) => h.service === service);
+      return this.dbListHealth(accountId);
     }
-    return this.getHealth(service, accountId);
+    return Promise.resolve(Array.from(this.health.values()).filter((h) => {
+      if (accountId && (!h.accountId || h.accountId !== accountId)) return false;
+      return true;
+    }));
   }
 
   listHealth(accountId?: AccountId): HealthCheck[] {
@@ -336,15 +359,8 @@ export class ObservabilityService {
     });
   }
 
-  async listHealthAsync(accountId?: AccountId): Promise<HealthCheck[]> {
-    if (this.useDb) {
-      return this.dbListHealth(accountId);
-    }
-    return Promise.resolve(this.listHealth(accountId));
-  }
-
   // Trigger an alert
-  triggerAlert(rule: string, severity: Alert["severity"], message: string, accountId?: AccountId): Alert {
+  async triggerAlert(rule: string, severity: Alert["severity"], message: string, accountId?: AccountId): Promise<Alert> {
     const alert: Alert = {
       id: crypto.randomUUID(),
       rule,
@@ -354,42 +370,15 @@ export class ObservabilityService {
       accountId,
     };
     if (this.useDb) {
-      void this.dbTriggerAlert(alert);
+      // DB write must succeed; alert is not valid until persisted.
+      await this.dbTriggerAlert(alert);
     } else {
       this.alerts.set(alert.id, alert);
     }
     return alert;
   }
 
-  async triggerAlertAsync(rule: string, severity: Alert["severity"], message: string, accountId?: AccountId): Promise<Alert> {
-    const alert: Alert = {
-      id: crypto.randomUUID(),
-      rule,
-      severity,
-      message,
-      triggeredAt: new Date().toISOString(),
-      accountId,
-    };
-    if (this.useDb) {
-      await this.dbTriggerAlert(alert);
-    } else {
-      this.triggerAlert(rule, severity, message, accountId);
-    }
-    return alert;
-  }
-
-  resolveAlert(id: string): Alert | undefined {
-    if (this.useDb) {
-      throw new Error("resolveAlert not available in DB mode; use resolveAlertAsync");
-    }
-    const alert = this.alerts.get(id);
-    if (!alert) return undefined;
-    alert.resolvedAt = new Date().toISOString();
-    this.alerts.set(id, alert);
-    return alert;
-  }
-
-  async resolveAlertAsync(id: string): Promise<Alert | undefined> {
+  async resolveAlert(id: string): Promise<Alert | undefined> {
     if (this.useDb) {
       const all = await this.dbListAlerts(undefined, undefined);
       const alert = all.find((a) => a.id === id);
@@ -402,7 +391,21 @@ export class ObservabilityService {
       }
       return { ...alert, resolvedAt: new Date().toISOString() };
     }
-    return this.resolveAlert(id);
+    const alert = this.alerts.get(id);
+    if (!alert) return undefined;
+    alert.resolvedAt = new Date().toISOString();
+    this.alerts.set(id, alert);
+    return alert;
+  }
+
+  async listAlertsAsync(resolved?: boolean, accountId?: AccountId): Promise<Alert[]> {
+    if (this.useDb) {
+      return this.dbListAlerts(resolved, accountId);
+    }
+    let result = Array.from(this.alerts.values());
+    if (resolved !== undefined) result = result.filter((a) => (a.resolvedAt ? true : false) === resolved);
+    if (accountId) result = result.filter((a) => a.accountId && a.accountId === accountId);
+    return Promise.resolve(result);
   }
 
   listAlerts(resolved?: boolean, accountId?: AccountId): Alert[] {
@@ -413,13 +416,6 @@ export class ObservabilityService {
     if (resolved !== undefined) result = result.filter((a) => (a.resolvedAt ? true : false) === resolved);
     if (accountId) result = result.filter((a) => a.accountId && a.accountId === accountId);
     return result;
-  }
-
-  async listAlertsAsync(resolved?: boolean, accountId?: AccountId): Promise<Alert[]> {
-    if (this.useDb) {
-      return this.dbListAlerts(resolved, accountId);
-    }
-    return Promise.resolve(this.listAlerts(resolved, accountId));
   }
 
   // Derived: duplicate-action rate from idempotency (proxy via metric).
@@ -439,29 +435,18 @@ export class ObservabilityService {
     if (this.useDb) {
       return 0;
     }
-    return this.duplicateActionRate(accountId);
+    const dup = await this.getMetricsAsync("duplicate_action", accountId);
+    const total = await this.getMetricsAsync("action_executed", accountId);
+    if (total.length === 0) return 0;
+    const d = dup.reduce((s, m) => s + m.value, 0);
+    const t = total.reduce((s, m) => s + m.value, 0) || 1;
+    return d / t;
   }
 
   // Privacy incident counter
-  recordPrivacyIncident(accountId?: AccountId): void {
-    this.recordMetric("privacy_incident", 1, {}, accountId);
-    this.triggerAlert("privacy_incident", "critical", "Privacy incident detected", accountId);
-  }
-
-  async recordPrivacyIncidentAsync(accountId?: AccountId): Promise<void> {
-    if (this.useDb) {
-      this.recordMetric("privacy_incident", 1, {}, accountId);
-      void this.dbTriggerAlert({
-        id: crypto.randomUUID(),
-        rule: "privacy_incident",
-        severity: "critical",
-        message: "Privacy incident detected",
-        triggeredAt: new Date().toISOString(),
-        accountId,
-      });
-    } else {
-      this.recordPrivacyIncident(accountId);
-    }
+  async recordPrivacyIncident(accountId?: AccountId): Promise<void> {
+    await this.recordMetric("privacy_incident", 1, {}, accountId);
+    await this.triggerAlert("privacy_incident", "critical", "Privacy incident detected", accountId);
   }
 }
 

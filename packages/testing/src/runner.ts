@@ -19,6 +19,7 @@ import { defaultOrchestrator } from "../../orchestrator/src/index.ts";
 import { defaultHandoff } from "../../approvals/src/index.ts";
 import { defaultVision } from "../../vision/src/index.ts";
 import { defaultConnected } from "../../connected/src/index.ts";
+import { defaultSideEffectPipeline } from "../../side-effects/src/index.ts";
 import { defaultObservability } from "../../observability/src/index.ts";
 import { defaultCache } from "../../cache/src/index.ts";
 import { z } from "zod";
@@ -160,8 +161,8 @@ async function runAuthSuite(): Promise<TestSuiteResult> {
 
       test("revoke session invalidates token", async () => {
         // Register a trusted device so validateSession's device check passes.
-        defaultAuth.pairDevice(UUID1 as any, "dev_1" as any, "web");
-        const s = defaultAuth.createSession(UUID1 as any, UUID1 as any, "dev_1" as any);
+        await defaultAuth.pairDevice(UUID1 as any, "dev_1" as any, "web");
+        const s = await defaultAuth.createSession(UUID1 as any, UUID1 as any, "dev_1" as any);
         assert((await defaultAuth.validateSession(s.id)) !== null, "session valid before revoke");
         await defaultAuth.revokeSession(s.id);
         assert((await defaultAuth.validateSession(s.id)) === null, "session invalid after revoke");
@@ -202,7 +203,7 @@ async function runAuthSuite(): Promise<TestSuiteResult> {
       }),
 
       test("device pairing and revocation", async () => {
-        const p = defaultAuth.pairDevice(UUID1 as any, "dev_pair_1" as any, "web");
+        const p = await defaultAuth.pairDevice(UUID1 as any, "dev_pair_1" as any, "web");
         assert(p.trusted === true, "pairing trusted");
         assert((await defaultAuth.getPairing("dev_pair_1" as any)) !== undefined, "pairing retrievable");
         assert(await defaultAuth.revokeDevice("dev_pair_1" as any) === true, "device revoked");
@@ -218,10 +219,10 @@ async function runAuthSuite(): Promise<TestSuiteResult> {
         assert((await defaultAuth.validateSession(result.accessToken)) === null, "session invalid after device revoked");
       }),
 
-      test("token scope grant and check", () => {
-        defaultAuth.grantTokenScope("int_1" as any, "email", ["read_only", "send"]);
-        assert(defaultAuth.hasScope("int_1" as any, "send") === true, "send scope present");
-        assert(defaultAuth.hasScope("int_1" as any, "calendar") === false, "calendar scope absent");
+      test("token scope grant and check", async () => {
+        await defaultAuth.grantTokenScope("int_1" as any, "email", ["read_only", "send"]);
+        assert(await defaultAuth.hasScope("int_1" as any, "send") === true, "send scope present");
+        assert(await defaultAuth.hasScope("int_1" as any, "calendar") === false, "calendar scope absent");
       }),
 
       test("account isolation: user A cannot read user B's objects", async () => {
@@ -248,10 +249,10 @@ async function runAuditSuite(): Promise<TestSuiteResult> {
         const nested = redact(obj.nested) as any;
         assert(nested.api_key === "[REDACTED]", "nested api_key redacted");
       }),
-      test("log and list with filters", () => {
+      test("log and list with filters", async () => {
         const logger = new AuditLogger();
-        logger.log({ actor: "user_a", accountId: UUID1 as any, resource: "task:1", action: "create", result: { ok: true } });
-        logger.log({ actor: "user_b", accountId: UUID2 as any, resource: "task:2", action: "cancel" });
+        await logger.log({ actor: "user_a", accountId: UUID1 as any, resource: "task:1", action: "create", result: { ok: true } });
+        await logger.log({ actor: "user_b", accountId: UUID2 as any, resource: "task:2", action: "cancel" });
         const all = logger.list();
         assert(all.length === 2, "two events logged");
         const filtered = logger.list({ actor: "user_a" });
@@ -259,9 +260,9 @@ async function runAuditSuite(): Promise<TestSuiteResult> {
         const byAccount = logger.list({ accountId: UUID1 as any });
         assert(byAccount.length === 1, "filter by account");
       }),
-      test("audit result redaction", () => {
+      test("audit result redaction", async () => {
         const logger = new AuditLogger();
-        const ev = logger.log({ actor: "u", resource: "r", action: "a", result: { password: "pw", data: "x" } });
+        const ev = await logger.log({ actor: "u", resource: "r", action: "a", result: { password: "pw", data: "x" } });
         assert((ev.result as any).password === "[REDACTED]", "result password redacted");
       }),
     ],
@@ -437,8 +438,8 @@ async function runIntegrationsSuite(): Promise<TestSuiteResult> {
   return runSuite({
     name: "integrations",
     tests: [
-      test("create and list integration client", () => {
-        const client = defaultIntegrations.create({
+      test("create and list integration client", async () => {
+        const client = await defaultIntegrations.create({
           userId: UUID1 as any,
           integrationId: "int_test" as any,
           provider: "email",
@@ -450,7 +451,7 @@ async function runIntegrationsSuite(): Promise<TestSuiteResult> {
         assert(conn.provider === "email", "connection provider");
       }),
       test("oauth connect/disconnect flow", async () => {
-        const client = defaultIntegrations.create({
+        const client = await defaultIntegrations.create({
           userId: UUID1 as any,
           integrationId: "int_oauth" as any,
           provider: "calendar",
@@ -465,24 +466,24 @@ async function runIntegrationsSuite(): Promise<TestSuiteResult> {
         await client.disconnect();
         assert(client.isConnected() === false, "disconnected");
       }),
-      test("list returns created clients", () => {
+      test("list returns created clients", async () => {
         const list = defaultIntegrations.list(UUID1 as any);
         assert(list.length >= 2, "at least 2 clients for user");
       }),
-      test("remove client", () => {
-        assert(defaultIntegrations.remove(UUID1 as any, "nonexistent") === false, "remove nonexistent false");
-        defaultIntegrations.create({ userId: UUID1 as any, integrationId: "int_rm" as any, provider: "browser", scopes: [] });
-        assert(defaultIntegrations.remove(UUID1 as any, "browser") === true, "browser removed");
+      test("remove client", async () => {
+        assert(await defaultIntegrations.remove(UUID1 as any, "nonexistent") === false, "remove nonexistent false");
+        await defaultIntegrations.create({ userId: UUID1 as any, integrationId: "int_rm" as any, provider: "browser", scopes: [] });
+        assert(await defaultIntegrations.remove(UUID1 as any, "browser") === true, "browser removed");
       }),
-      test("integrations accountId tenant isolation", () => {
-        defaultIntegrations.create({
+      test("integrations accountId tenant isolation", async () => {
+        await defaultIntegrations.create({
           userId: UUID1 as any,
           accountId: "acct-int-1" as any,
           integrationId: "int_iso_1" as any,
           provider: "email",
           scopes: ["read_only"],
         });
-        defaultIntegrations.create({
+        await defaultIntegrations.create({
           userId: UUID1 as any,
           accountId: "acct-int-2" as any,
           integrationId: "int_iso_2" as any,
@@ -694,8 +695,8 @@ async function runAnalyticsSuite(): Promise<TestSuiteResult> {
   return runSuite({
     name: "analytics",
     tests: [
-      test("register and list metrics", () => {
-        defaultAnalytics.registerMetric({
+      test("register and list metrics", async () => {
+        await defaultAnalytics.registerMetric({
           id: "m_test" as any,
           userId: UUID1 as any,
           name: "Test Metric",
@@ -709,8 +710,8 @@ async function runAnalyticsSuite(): Promise<TestSuiteResult> {
         const metrics = defaultAnalytics.listMetrics(UUID1 as any);
         assert(metrics.length >= 1, "metric listed");
       }),
-      test("record and query value", () => {
-        defaultAnalytics.recordValue({
+      test("record and query value", async () => {
+        await defaultAnalytics.recordValue({
           id: "mv_test" as any,
           metricId: "m_test" as any,
           value: 42,
@@ -731,8 +732,8 @@ async function runAnalyticsSuite(): Promise<TestSuiteResult> {
         assert(values.length >= 1, "value queried");
         assert(values[0]!.value === 42, "value correct");
       }),
-      test("build report preserves sources and assumptions", () => {
-        const report = defaultAnalytics.buildReport({
+      test("build report preserves sources and assumptions", async () => {
+        const report = await defaultAnalytics.buildReport({
           userId: UUID1 as any,
           title: "Test Report",
           metrics: [{ metricId: "m_test", dateRangeStart: new Date(Date.now() - 86400000).toISOString(), dateRangeEnd: new Date().toISOString() }],
@@ -748,8 +749,8 @@ async function runAnalyticsSuite(): Promise<TestSuiteResult> {
         assert(fc.points.every((p) => p.isForecast === true), "all points forecast");
         assert(fc.assumption.includes("not an actual"), "assumption warns not actual");
       }),
-      test("analytics accountId tenant isolation", () => {
-        defaultAnalytics.registerMetric({
+      test("analytics accountId tenant isolation", async () => {
+        await defaultAnalytics.registerMetric({
           id: "m_acct_a" as any,
           userId: UUID1 as any,
           accountId: "acct-a" as any,
@@ -760,7 +761,7 @@ async function runAnalyticsSuite(): Promise<TestSuiteResult> {
           fiscalPeriod: "calendar_month" as any,
           source: "test",
         });
-        defaultAnalytics.registerMetric({
+        await defaultAnalytics.registerMetric({
           id: "m_acct_b" as any,
           userId: UUID1 as any,
           accountId: "acct-b" as any,
@@ -1107,8 +1108,8 @@ async function runVisionSuite(): Promise<TestSuiteResult> {
           await defaultVision.analyzeImage({ snapshotId: snap.id, userId: UUID2 as any, remoteAuthorization: false });
         }, "wrong user throws");
       }),
-      test("security check start/stop", () => {
-        const mode = defaultVision.startSecurityCheck({
+      test("security check start/stop", async () => {
+        const mode = await defaultVision.startSecurityCheck({
           userId: UUID1 as any,
           deviceId: "dev_sc" as any,
           durationMinutes: 15,
@@ -1116,25 +1117,179 @@ async function runVisionSuite(): Promise<TestSuiteResult> {
         assert(mode.active === true, "security check active");
         assert(mode.visibleIndicator === true, "visible indicator");
         assert(mode.localFirst === true, "local first");
-        const stopped = defaultVision.stopSecurityCheck(mode.id, UUID1 as any);
+        const stopped = await defaultVision.stopSecurityCheck(mode.id, UUID1 as any);
         assert(stopped !== undefined, "stop returns mode");
         assert(stopped!.active === false, "stopped");
         assert(stopped!.stoppedAt !== undefined, "stoppedAt set");
       }),
-      test("list security checks for user", () => {
-        const modes = defaultVision.listSecurityChecks(UUID1 as any);
+      test("list security checks for user", async () => {
+        const modes = await defaultVision.listSecurityChecks(UUID1 as any);
         assert(modes.length >= 1, "modes listed");
       }),
-      test("record sensor reading with breach", () => {
-        const reading = defaultVision.recordSensorReading({
+      test("record sensor reading with breach", async () => {
+        const reading = await defaultVision.recordSensorReading({
           deviceId: "dev_s" as any,
           sensorType: "smoke",
           value: "high",
           thresholdBreach: true,
         });
         assert(reading.thresholdBreach === true, "breach flagged");
-        const list = defaultVision.listSensorReadings("dev_s" as any);
+        const list = await defaultVision.listSensorReadings("dev_s" as any);
         assert(list.length >= 1, "readings listed");
+      }),
+    ],
+  });
+}
+
+async function runModelGatewaySuite(): Promise<TestSuiteResult> {
+  return runSuite({
+    name: "model-gateway",
+    tests: [
+      test("mock chat returns labeled mock response", async () => {
+        const gw = new (await import("../../model-gateway/src/index.ts")).ModelGateway({ provider: "mock" });
+        const resp = await gw.chat({
+          model: "test-model",
+          messages: [{ role: "user", content: "hello" }],
+          stream: false,
+          accountId: "acct-mg" as any,
+        });
+        assert(resp.isMock === true, "mock response is labeled");
+        assert(resp.provider === "mock", "provider is mock");
+        assert(resp.message.content.includes("[MOCK MODEL]"), "mock label present");
+      }),
+      test("mock chat enforces rate limit", async () => {
+        const gw = new (await import("../../model-gateway/src/index.ts")).ModelGateway({ provider: "mock", rateLimitPerMinute: 2 });
+        await gw.chat({ model: "m", messages: [{ role: "user", content: "a" }], stream: false, accountId: "acct-rl" as any });
+        await gw.chat({ model: "m", messages: [{ role: "user", content: "b" }], stream: false, accountId: "acct-rl" as any });
+        let rateLimited = false;
+        try {
+          await gw.chat({ model: "m", messages: [{ role: "user", content: "c" }], stream: false, accountId: "acct-rl" as any });
+        } catch {
+          rateLimited = true;
+        }
+        assert(rateLimited === true, "rate limit enforced");
+      }),
+      test("mock chat metrics tracked", async () => {
+        const gw = new (await import("../../model-gateway/src/index.ts")).ModelGateway({ provider: "mock" });
+        await gw.chat({ model: "m", messages: [{ role: "user", content: "x" }], stream: false, accountId: "acct-metrics" as any });
+        const m = gw.getMetrics();
+        assert(m.requests >= 1, "requests tracked");
+        assert(m.mockRequests >= 1, "mock requests tracked");
+      }),
+      test("real provider without apiKey throws", async () => {
+        const gw = new (await import("../../model-gateway/src/index.ts")).ModelGateway({ provider: "openai" });
+        let threw = false;
+        try {
+          await gw.chat({ model: "gpt-4", messages: [{ role: "user", content: "x" }], stream: false });
+        } catch {
+          threw = true;
+        }
+        assert(threw === true, "real provider without apiKey throws");
+      }),
+      test("list calls returns empty in memory mode", async () => {
+        const gw = new (await import("../../model-gateway/src/index.ts")).ModelGateway({ provider: "mock" });
+        const calls = await gw.listCallsAsync();
+        assert(Array.isArray(calls), "returns array");
+      }),
+    ],
+  });
+}
+
+async function runSideEffectsSuite(): Promise<TestSuiteResult> {
+  return runSuite({
+    name: "side-effects",
+    tests: [
+      test("execute side effect returns completed record", async () => {
+        const result = await defaultSideEffectPipeline.execute({
+          userId: UUID1 as any,
+          toolId: "test_tool",
+          action: "test_action",
+          input: { key: "value" },
+        });
+        assert(result.executed === true, "side effect executed");
+        assert(result.record.status === "completed", "status completed");
+        assert(result.record.toolId === "test_tool", "tool id set");
+      }),
+      test("idempotency: same key returns replayed result", async () => {
+        const key = "idem_key_1";
+        const r1 = await defaultSideEffectPipeline.execute({
+          idempotencyKey: key,
+          userId: UUID1 as any,
+          toolId: "t",
+          action: "a",
+          input: { x: 1 },
+        });
+        assert(r1.executed === true, "first execution");
+        const r2 = await defaultSideEffectPipeline.execute({
+          idempotencyKey: key,
+          userId: UUID1 as any,
+          toolId: "t",
+          action: "a",
+          input: { x: 1 },
+        });
+        assert(r2.executed === false, "second execution is replay");
+        assert(r2.record.id === r1.record.id, "same record id");
+      }),
+      test("cancel pending side effect", async () => {
+        // Create a side effect that completes immediately; cancelling a completed
+        // record should return false (only pending/executing can be cancelled).
+        const result = await defaultSideEffectPipeline.execute({
+          userId: UUID1 as any,
+          toolId: "t",
+          action: "a",
+          input: {},
+        });
+        assert(result.record.status === "completed", "effect completed");
+        const cancelled = await defaultSideEffectPipeline.cancel(result.record.id, UUID1 as any);
+        assert(cancelled === false, "cannot cancel completed effect");
+      }),
+      test("compensate completed side effect", async () => {
+        const result = await defaultSideEffectPipeline.execute({
+          userId: UUID1 as any,
+          toolId: "t",
+          action: "a",
+          input: {},
+        });
+        const compensated = await defaultSideEffectPipeline.compensate(result.record.id, UUID1 as any);
+        assert(compensated === true, "compensated");
+        const record = await defaultSideEffectPipeline.get(result.record.id);
+        assert(record!.status === "compensated", "status compensated");
+      }),
+      test("list side effects for user", async () => {
+        await defaultSideEffectPipeline.execute({
+          userId: UUID1 as any,
+          toolId: "t1",
+          action: "a1",
+          input: {},
+        });
+        await defaultSideEffectPipeline.execute({
+          userId: UUID1 as any,
+          toolId: "t2",
+          action: "a2",
+          input: {},
+        });
+        const list = await defaultSideEffectPipeline.list(UUID1 as any);
+        assert(list.length >= 2, "at least 2 side effects for user");
+      }),
+      test("side effects accountId tenant isolation", async () => {
+        await defaultSideEffectPipeline.execute({
+          userId: UUID1 as any,
+          accountId: "acct-se-1" as any,
+          toolId: "t",
+          action: "a",
+          input: {},
+        });
+        await defaultSideEffectPipeline.execute({
+          userId: UUID1 as any,
+          accountId: "acct-se-2" as any,
+          toolId: "t",
+          action: "a",
+          input: {},
+        });
+        const list1 = await defaultSideEffectPipeline.list(UUID1 as any, "acct-se-1" as any);
+        assert(list1.length === 1, "only one for acct-se-1");
+        const list2 = await defaultSideEffectPipeline.list(UUID1 as any, "acct-se-2" as any);
+        assert(list2.length === 1, "only one for acct-se-2");
       }),
     ],
   });
@@ -1144,8 +1299,8 @@ async function runConnectedSuite(): Promise<TestSuiteResult> {
   return runSuite({
     name: "connected",
     tests: [
-      test("register device", () => {
-        const d = defaultConnected.registerDevice({
+      test("register device", async () => {
+        const d = await defaultConnected.registerDevice({
           userId: UUID1 as any,
           type: "lock",
           platform: "web",
@@ -1154,12 +1309,12 @@ async function runConnectedSuite(): Promise<TestSuiteResult> {
         assert(d.hardwareLocked === true, "lock hardware locked");
         assert(d.visibleState === true, "visible state");
       }),
-      test("list devices for user", () => {
-        const list = defaultConnected.listDevices(UUID1 as any);
+      test("list devices for user", async () => {
+        const list = await defaultConnected.listDevicesAsync(UUID1 as any);
         assert(list.length >= 1, "devices listed");
       }),
       test("safe command executes", async () => {
-        const d = defaultConnected.registerDevice({
+        const d = await defaultConnected.registerDevice({
           userId: UUID1 as any,
           type: "light",
           platform: "web",
@@ -1175,7 +1330,7 @@ async function runConnectedSuite(): Promise<TestSuiteResult> {
         assert(cmd.hardwareEnforced === false, "safe not hardware enforced");
       }),
       test("hazardous command is hardware enforced", async () => {
-        const d = defaultConnected.registerDevice({
+        const d = await defaultConnected.registerDevice({
           userId: UUID1 as any,
           type: "vehicle",
           platform: "web",
@@ -1189,39 +1344,39 @@ async function runConnectedSuite(): Promise<TestSuiteResult> {
         assert(cmd.hardwareEnforced === true, "hazardous hardware enforced");
         assert(cmd.requiresConfirmation === true, "hazardous requires confirmation");
       }),
-      test("emergency stop locks device", () => {
-        const d = defaultConnected.registerDevice({
+      test("emergency stop locks device", async () => {
+        const d = await defaultConnected.registerDevice({
           userId: UUID1 as any,
           type: "alarm",
           platform: "web",
         });
-        const stopped = defaultConnected.emergencyStop(d.id, UUID1 as any);
+        const stopped = await defaultConnected.emergencyStop(d.id, UUID1 as any);
         assert(stopped !== undefined, "emergency stop returns device");
         assert(stopped!.emergencyStop === true, "emergency stop active");
         assert(stopped!.hardwareLocked === true, "hardware locked");
       }),
-      test("emergency stop wrong user returns undefined", () => {
-        const d = defaultConnected.registerDevice({
+      test("emergency stop wrong user returns undefined", async () => {
+        const d = await defaultConnected.registerDevice({
           userId: UUID1 as any,
           type: "light",
           platform: "web",
         });
-        const r = defaultConnected.emergencyStop(d.id, UUID2 as any);
+        const r = await defaultConnected.emergencyStop(d.id, UUID2 as any);
         assert(r === undefined, "wrong user cannot emergency stop");
       }),
-      test("clear emergency stop", () => {
-        const d = defaultConnected.registerDevice({
+      test("clear emergency stop", async () => {
+        const d = await defaultConnected.registerDevice({
           userId: UUID1 as any,
           type: "light",
           platform: "web",
         });
-        defaultConnected.emergencyStop(d.id, UUID1 as any);
-        const cleared = defaultConnected.clearEmergencyStop(d.id, UUID1 as any);
+        await defaultConnected.emergencyStop(d.id, UUID1 as any);
+        const cleared = await defaultConnected.clearEmergencyStop(d.id, UUID1 as any);
         assert(cleared!.emergencyStop === false, "cleared");
         assert(cleared!.hardwareLocked === false, "unlocked");
       }),
       test("list commands for device", async () => {
-        const d = defaultConnected.registerDevice({
+        const d = await defaultConnected.registerDevice({
           userId: UUID1 as any,
           type: "thermostat",
           platform: "web",
@@ -1235,14 +1390,14 @@ async function runConnectedSuite(): Promise<TestSuiteResult> {
         const cmds = defaultConnected.listCommands(d.id);
         assert(cmds.length >= 1, "commands listed");
       }),
-      test("connected accountId tenant isolation", () => {
-        defaultConnected.registerDevice({
+      test("connected accountId tenant isolation", async () => {
+        await defaultConnected.registerDevice({
           userId: UUID1 as any,
           accountId: "acct-x" as any,
           type: "light",
           platform: "web",
         });
-        defaultConnected.registerDevice({
+        await defaultConnected.registerDevice({
           userId: UUID1 as any,
           accountId: "acct-y" as any,
           type: "lock",
@@ -1263,22 +1418,22 @@ async function runObservabilitySuite(): Promise<TestSuiteResult> {
   return runSuite({
     name: "observability",
     tests: [
-      test("record and get metrics", () => {
-        defaultObservability.recordMetric("task_completion", 1, { status: "success" });
-        defaultObservability.recordMetric("task_completion", 1, { status: "success" });
+      test("record and get metrics", async () => {
+        await defaultObservability.recordMetric("task_completion", 1, { status: "success" });
+        await defaultObservability.recordMetric("task_completion", 1, { status: "success" });
         const metrics = defaultObservability.getMetrics("task_completion");
         assert(metrics.length >= 2, "metrics recorded");
-        const sum = metrics.reduce((a, m) => a + m.value, 0);
+        const sum = metrics.reduce((a: number, m: { value: number }) => a + m.value, 0);
         assert(sum === 2, "metric values summed");
       }),
-      test("log with redaction", () => {
-        defaultObservability.log("error", "password=secret123 leaked", "api", { user: "u1" });
+      test("log with redaction", async () => {
+        await defaultObservability.log("error", "password=secret123 leaked", "api", { user: "u1" });
         const logs = defaultObservability.getLogs("error", "api");
         assert(logs.length >= 1, "log recorded");
         assert(logs[0]!.message.includes("[REDACTED]"), "password redacted");
       }),
-      test("health check", () => {
-        defaultObservability.setHealth("db", {
+      test("health check", async () => {
+        await defaultObservability.setHealth("db", {
           service: "db",
           status: "healthy",
           latencyMs: 5,
@@ -1291,31 +1446,31 @@ async function runObservabilitySuite(): Promise<TestSuiteResult> {
         const all = defaultObservability.listHealth();
         assert(all.length >= 1, "health listed");
       }),
-      test("alert trigger and resolve", () => {
-        const alert = defaultObservability.triggerAlert("high_latency", "critical", "latency high");
+      test("alert trigger and resolve", async () => {
+        const alert = await defaultObservability.triggerAlert("high_latency", "critical", "latency high");
         assert(alert.severity === "critical", "severity");
         const list = defaultObservability.listAlerts();
         assert(list.length >= 1, "alerts listed");
-        const resolved = defaultObservability.resolveAlert(alert.id);
+        const resolved = await defaultObservability.resolveAlert(alert.id);
         assert(resolved !== undefined, "resolve returns alert");
         assert(resolved!.resolvedAt !== undefined, "resolvedAt set");
         const unresolved = defaultObservability.listAlerts(false);
         assert(unresolved.length === 0, "no unresolved after resolve");
       }),
-      test("privacy incident triggers critical alert", () => {
-        defaultObservability.recordPrivacyIncident();
+      test("privacy incident triggers critical alert", async () => {
+        await defaultObservability.recordPrivacyIncident();
         const list = defaultObservability.listAlerts(false);
         assert(list.length >= 1, "privacy alert present");
       }),
-      test("duplicate action rate", () => {
-        defaultObservability.recordMetric("action_executed", 10);
-        defaultObservability.recordMetric("duplicate_action", 1);
+      test("duplicate action rate", async () => {
+        await defaultObservability.recordMetric("action_executed", 10);
+        await defaultObservability.recordMetric("duplicate_action", 1);
         const rate = defaultObservability.duplicateActionRate();
         assert(rate === 0.1, "duplicate rate computed");
       }),
-      test("observability accountId tenant isolation", () => {
-        defaultObservability.recordMetric("task_completion", 1, { status: "success" }, "acct-obs-1" as any);
-        defaultObservability.recordMetric("task_completion", 1, { status: "success" }, "acct-obs-2" as any);
+      test("observability accountId tenant isolation", async () => {
+        await defaultObservability.recordMetric("task_completion", 1, { status: "success" }, "acct-obs-1" as any);
+        await defaultObservability.recordMetric("task_completion", 1, { status: "success" }, "acct-obs-2" as any);
         const m1 = defaultObservability.getMetrics("task_completion", "acct-obs-1" as any);
         assert(m1.length === 1, "only metric for acct-obs-1");
         const m2 = defaultObservability.getMetrics("task_completion", "acct-obs-2" as any);
@@ -1380,11 +1535,11 @@ async function runPhase15TenantIsolationSuite(): Promise<TestSuiteResult> {
         assert(vB === "valueB", "cache account B gets its own value");
         assert(vA !== vB, "cache values differ across accounts");
       }),
-      test("observability: cross-account isolation", () => {
+      test("observability: cross-account isolation", async () => {
         const acctA = "acct-obs-a" as any;
         const acctB = "acct-obs-b" as any;
-        defaultObservability.recordMetric("test_metric", 1, {}, acctA);
-        defaultObservability.recordMetric("test_metric", 2, {}, acctB);
+        await defaultObservability.recordMetric("test_metric", 1, {}, acctA);
+        await defaultObservability.recordMetric("test_metric", 2, {}, acctB);
         const mA = defaultObservability.getMetrics("test_metric", acctA);
         const mB = defaultObservability.getMetrics("test_metric", acctB);
         assert(mA.length === 1, "observability account A sees only its metric");
@@ -1430,23 +1585,23 @@ async function runPhase15TenantIsolationSuite(): Promise<TestSuiteResult> {
         assert(devsA[0]!.type === "light", "connected account A device type correct");
         assert(devsB[0]!.type === "thermostat", "connected account B device type correct");
       }),
-      test("vision: cross-account isolation", () => {
+      test("vision: cross-account isolation", async () => {
         const acctA = "acct-vision-a" as any;
         const acctB = "acct-vision-b" as any;
-        defaultVision.recordSensorReading({
+        await defaultVision.recordSensorReading({
           deviceId: "dev_v_a" as any,
           accountId: acctA,
           sensorType: "motion",
           value: "detected",
         });
-        defaultVision.recordSensorReading({
+        await defaultVision.recordSensorReading({
           deviceId: "dev_v_b" as any,
           accountId: acctB,
           sensorType: "smoke",
           value: "high",
         });
-        const readingsA = defaultVision.listSensorReadings("dev_v_a" as any, acctA);
-        const readingsB = defaultVision.listSensorReadings("dev_v_b" as any, acctB);
+        const readingsA = await defaultVision.listSensorReadings("dev_v_a" as any, acctA);
+        const readingsB = await defaultVision.listSensorReadings("dev_v_b" as any, acctB);
         assert(readingsA.length === 1, "vision account A sees only its reading");
         assert(readingsB.length === 1, "vision account B sees only its reading");
       }),
@@ -1659,9 +1814,9 @@ async function runPhase2Suite(): Promise<TestSuiteResult> {
         assert(derived1.toString("hex") !== derived3.toString("hex"), "different passwords produce different hashes");
       }),
 
-      test("audit redaction removes sensitive fields", () => {
+      test("audit redaction removes sensitive fields", async () => {
         const logger = new AuditLogger();
-        const ev = logger.log({
+        const ev = await logger.log({
           actor: "user_a",
           accountId: "acct_a" as any,
           resource: "task:1",
@@ -1703,8 +1858,8 @@ async function runPhase3Suite(): Promise<TestSuiteResult> {
     name: "phase3 (schemas & tool contracts)",
     tests: [
       test("parseUserId validates and returns branded UUID", () => {
-        const id = parseUserId("11111111-1111-1111-1111-111111111111");
-        assert(id === "11111111-1111-1111-1111-111111111111", "parsed UUID matches");
+        const id = parseUserId("11111111-1111-1111-8111-111111111111");
+        assert(id === "11111111-1111-1111-8111-111111111111", "parsed UUID matches");
         assert(typeof id === "string", "result is a string");
       }),
 
@@ -1715,10 +1870,10 @@ async function runPhase3Suite(): Promise<TestSuiteResult> {
       }),
 
       test("parseDeviceId, parseAccountId, parseTaskId validate branded IDs", () => {
-        assert(parseDeviceId("22222222-2222-2222-2222-222222222222") === "22222222-2222-2222-2222-222222222222");
-        assert(parseAccountId("33333333-3333-3333-3333-333333333333") === "33333333-3333-3333-3333-333333333333");
-        assert(parseTaskId("44444444-4444-4444-4444-444444444444") === "44444444-4444-4444-4444-444444444444");
-        assert(parseToolId("55555555-5555-5555-5555-555555555555") === "55555555-5555-5555-5555-555555555555");
+        assert(parseDeviceId("22222222-2222-2222-8222-222222222222") === "22222222-2222-2222-8222-222222222222");
+        assert(parseAccountId("33333333-3333-3333-8333-333333333333") === "33333333-3333-3333-8333-333333333333");
+        assert(parseTaskId("44444444-4444-4444-8444-444444444444") === "44444444-4444-4444-8444-444444444444");
+        assert(parseToolId("55555555-5555-5555-8555-555555555555") === "55555555-5555-5555-8555-555555555555");
       }),
 
       test("tool registration accepts valid definition", () => {
@@ -1875,14 +2030,14 @@ async function runOrchestratorSuite(): Promise<TestSuiteResult> {
   return runSuite({
     name: "orchestrator",
     tests: [
-      test("create conversation with accountId", () => {
-        const conv = defaultOrchestrator.createConversation(UUID1 as any, DEV1 as any, "Test Conv", "acct-1" as any);
+      test("create conversation with accountId", async () => {
+        const conv = await defaultOrchestrator.createConversation(UUID1 as any, DEV1 as any, "Test Conv", "acct-1" as any);
         assert(conv.userId === UUID1, "userId set");
         assert(conv.accountId === "acct-1", "accountId set");
         assert(conv.deviceId === DEV1, "deviceId set");
       }),
-      test("create task with confirmation card", () => {
-        const { task, confirmationCard } = defaultOrchestrator.createTask({
+      test("create task with confirmation card", async () => {
+        const { task, confirmationCard } = await defaultOrchestrator.createTask({
           userId: UUID1 as any,
           deviceId: DEV1 as any,
           accountId: "acct-1" as any,
@@ -1900,8 +2055,8 @@ async function runOrchestratorSuite(): Promise<TestSuiteResult> {
         assert(confirmationCard !== undefined, "confirmation card created");
         assert(confirmationCard!.action === "send email", "confirmation card action set");
       }),
-      test("create task without confirmation for read-only", () => {
-        const { task, confirmationCard } = defaultOrchestrator.createTask({
+      test("create task without confirmation for read-only", async () => {
+        const { task, confirmationCard } = await defaultOrchestrator.createTask({
           userId: UUID1 as any,
           deviceId: DEV1 as any,
           interpretation: {
@@ -1916,8 +2071,8 @@ async function runOrchestratorSuite(): Promise<TestSuiteResult> {
         assert(task.state === "planned", "task planned for read-only");
         assert(confirmationCard === undefined, "no confirmation card for read-only");
       }),
-      test("list tasks for user", () => {
-        defaultOrchestrator.createTask({
+      test("list tasks for user", async () => {
+        await defaultOrchestrator.createTask({
           userId: UUID1 as any,
           deviceId: DEV1 as any,
           interpretation: {
@@ -1926,7 +2081,7 @@ async function runOrchestratorSuite(): Promise<TestSuiteResult> {
             planSteps: [{ action: "read", risk: "read" }],
           },
         });
-        defaultOrchestrator.createTask({
+        await defaultOrchestrator.createTask({
           userId: UUID2 as any,
           deviceId: DEV2 as any,
           interpretation: {
@@ -1940,8 +2095,8 @@ async function runOrchestratorSuite(): Promise<TestSuiteResult> {
         const tasks2 = defaultOrchestrator.listTasks(UUID2 as any);
         assert(tasks2.length >= 1, "tasks listed for user 2");
       }),
-      test("list tasks respects accountId filter", () => {
-        defaultOrchestrator.createTask({
+      test("list tasks respects accountId filter", async () => {
+        await defaultOrchestrator.createTask({
           userId: UUID1 as any,
           deviceId: DEV1 as any,
           accountId: "acct-a" as any,
@@ -1951,7 +2106,7 @@ async function runOrchestratorSuite(): Promise<TestSuiteResult> {
             planSteps: [{ action: "read", risk: "read" }],
           },
         });
-        defaultOrchestrator.createTask({
+        await defaultOrchestrator.createTask({
           userId: UUID1 as any,
           deviceId: DEV1 as any,
           accountId: "acct-b" as any,
@@ -1968,8 +2123,8 @@ async function runOrchestratorSuite(): Promise<TestSuiteResult> {
         assert(listB.length === 1, "only task b for acct-b");
         assert(listB[0]!.goal === "task b", "task b goal correct");
       }),
-      test("confirm pending task", () => {
-        const { task } = defaultOrchestrator.createTask({
+      test("confirm pending task", async () => {
+        const { task } = await defaultOrchestrator.createTask({
           userId: UUID1 as any,
           deviceId: DEV1 as any,
           interpretation: {
@@ -1979,12 +2134,12 @@ async function runOrchestratorSuite(): Promise<TestSuiteResult> {
           },
         });
         assert(task.state === "waiting_for_confirmation", "task awaiting confirmation");
-        const { task: confirmedTask, confirmed: wasConfirmed } = defaultOrchestrator.confirmTask(task.id, UUID1 as any);
+        const { task: confirmedTask, confirmed: wasConfirmed } = await defaultOrchestrator.confirmTask(task.id, UUID1 as any);
         assert(wasConfirmed === true, "confirmation succeeded");
         assert(confirmedTask.state === "executing", "task now executing");
       }),
-      test("confirm non-pending task returns false", () => {
-        const { task } = defaultOrchestrator.createTask({
+      test("confirm non-pending task returns false", async () => {
+        const { task } = await defaultOrchestrator.createTask({
           userId: UUID1 as any,
           deviceId: DEV1 as any,
           interpretation: {
@@ -1993,11 +2148,11 @@ async function runOrchestratorSuite(): Promise<TestSuiteResult> {
             planSteps: [{ action: "read", risk: "read" }],
           },
         });
-        const { confirmed } = defaultOrchestrator.confirmTask(task.id, UUID1 as any);
+        const { confirmed } = await defaultOrchestrator.confirmTask(task.id, UUID1 as any);
         assert(confirmed === false, "confirmation rejected for non-pending task");
       }),
-      test("cancel task", () => {
-        const { task } = defaultOrchestrator.createTask({
+      test("cancel task", async () => {
+        const { task } = await defaultOrchestrator.createTask({
           userId: UUID1 as any,
           deviceId: DEV1 as any,
           interpretation: {
@@ -2006,16 +2161,16 @@ async function runOrchestratorSuite(): Promise<TestSuiteResult> {
             planSteps: [{ action: "read", risk: "read" }],
           },
         });
-        const cancelled = defaultOrchestrator.cancelTask(task.id, UUID1 as any);
+        const cancelled = await defaultOrchestrator.cancelTask(task.id, UUID1 as any);
         assert(cancelled.state === "cancelled", "task cancelled");
       }),
       test("getTask returns undefined for nonexistent", () => {
         const task = defaultOrchestrator.getTask("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
         assert(task === undefined, "nonexistent task returns undefined");
       }),
-      test("append and get messages", () => {
-        const conv = defaultOrchestrator.createConversation(UUID1 as any, DEV1 as any, "Msg Conv");
-        const msg = defaultOrchestrator.appendMessage(conv.id, "user", "hello");
+      test("append and get messages", async () => {
+        const conv = await defaultOrchestrator.createConversation(UUID1 as any, DEV1 as any, "Msg Conv");
+        const msg = await defaultOrchestrator.appendMessage(conv.id, "user", "hello");
         assert(msg.content === "hello", "message content set");
         assert(msg.role === "user", "message role set");
         const msgs = defaultOrchestrator.getMessages(conv.id);
@@ -2040,6 +2195,8 @@ async function main(): Promise<void> {
     runApprovalsSuite(),
     runHandoffSuite(),
     runVisionSuite(),
+    runModelGatewaySuite(),
+    runSideEffectsSuite(),
     runConnectedSuite(),
     runObservabilitySuite(),
     runCacheSuite(),

@@ -3,7 +3,7 @@
 
 -- ======================================================================
 -- Cache entries (dual-mode: Redis + PostgreSQL + in-memory)
-// ======================================================================
+-- ======================================================================
 CREATE TABLE IF NOT EXISTS cache_entries (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
@@ -106,7 +106,7 @@ CREATE INDEX IF NOT EXISTS idx_policy_decisions_created_at ON policy_decisions(c
 
 -- ======================================================================
 -- Storage objects (dual-mode: S3 + PostgreSQL + in-memory)
-// ======================================================================
+-- ======================================================================
 CREATE TABLE IF NOT EXISTS storage_objects (
   key TEXT PRIMARY KEY,
   bucket TEXT NOT NULL,
@@ -132,6 +132,8 @@ CREATE TABLE IF NOT EXISTS tool_executions (
   output JSONB,
   status TEXT NOT NULL DEFAULT 'ok',
   error TEXT,
+  idempotency_key TEXT,
+  payload_hash TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 

@@ -539,9 +539,9 @@ export class Orchestrator {
   // Confirm / cancel a pending task
   // ------------------------------------------------------------------
 
-  confirmTask(taskId: string, actor: string): { task: Task; confirmed: boolean } {
+  async confirmTask(taskId: string, actor: string): Promise<{ task: Task; confirmed: boolean }> {
     if (this.useDb) {
-      throw new Error("confirmTask not available in DB mode; use confirmTaskAsync");
+      return this.confirmTaskAsync(taskId, actor);
     }
     const task = this.tasks.get(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
@@ -554,7 +554,7 @@ export class Orchestrator {
     task.pendingConfirmation = undefined;
     task.updatedAt = new Date().toISOString();
     this.tasks.set(taskId, task);
-    void defaultAudit.log({
+    await defaultAudit.log({
       actor,
       accountId: task.accountId,
       resource: `task:${taskId}`,
@@ -577,7 +577,7 @@ export class Orchestrator {
       task.pendingConfirmation = undefined;
       task.updatedAt = new Date().toISOString();
       await this.dbUpdateTask(task);
-      void defaultAudit.log({
+      await defaultAudit.log({
         actor,
         accountId: task.accountId,
         resource: `task:${taskId}`,
@@ -589,9 +589,9 @@ export class Orchestrator {
     return this.confirmTask(taskId, actor);
   }
 
-  cancelTask(taskId: string, actor: string): Task {
+  async cancelTask(taskId: string, actor: string): Promise<Task> {
     if (this.useDb) {
-      throw new Error("cancelTask not available in DB mode; use cancelTaskAsync");
+      return this.cancelTaskAsync(taskId, actor);
     }
     let task = this.tasks.get(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
@@ -600,7 +600,7 @@ export class Orchestrator {
     task.state = "cancelled" as TaskState;
     task.updatedAt = new Date().toISOString();
     this.tasks.set(taskId, task);
-    void defaultAudit.log({
+    await defaultAudit.log({
       actor,
       accountId: task.accountId,
       resource: `task:${taskId}`,
@@ -618,7 +618,7 @@ export class Orchestrator {
       if (!transition.ok) throw new Error(transition.reason!);
       const updated: Task = { ...task, state: "cancelled" as TaskState, updatedAt: new Date().toISOString() };
       await this.dbUpdateTask(updated);
-      void defaultAudit.log({
+      await defaultAudit.log({
         actor,
         accountId: task.accountId,
         resource: `task:${taskId}`,

@@ -1,6 +1,5 @@
 import { z } from "zod";
-import type { UserId, IntegrationId } from "../../schemas/src/index.ts";
-import { IntegrationClient, type IntegrationClientOptions, type IntegrationCapabilityDef, type ConfirmationRule } from "./base.ts";
+import { IntegrationClient, type IntegrationClientOptions, type IntegrationCapabilityDef } from "./base.ts";
 
 // ---------------------------------------------------------------------------
 // Email integration (spec section 9)
@@ -83,7 +82,7 @@ export class EmailIntegration extends IntegrationClient {
     this.connectedAt = undefined;
   }
 
-  async request(path: string, init: RequestInit = {}): Promise<unknown> {
+  async request(path: string, _init: RequestInit = {}): Promise<unknown> {
     if (!this.accessToken) throw new Error("Email integration not connected");
     // Mock provider response
     if (path === "/me") {

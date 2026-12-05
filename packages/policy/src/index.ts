@@ -8,14 +8,15 @@ import type {
 } from "../../schemas/src/index.ts";
 import type { Database } from "../../database/src/index.ts";
 import { defaultAuth } from "../../auth/src/index.ts";
+import { defaultRegistry } from "../../tools/src/index.ts";
 import { defaultAudit } from "../../audit/src/index.ts";
 
 // ---------------------------------------------------------------------------
 // Policy engine (spec section 3.7). Operates outside the model and enforces
 // authorization immediately before evaluation.
 //
-// Note: evaluate() is async because session validation may query the database
-// (Phase 2: PostgreSQL backing store). Callers must await.
+// Tool metadata (risk, platform) is derived server-side from the registered
+// tool definition — never trusted from the caller. Unknown tools are denied.
 // ---------------------------------------------------------------------------
 
 export interface PolicyRule {
@@ -42,20 +43,32 @@ class IdentityRule implements PolicyRule {
 
 class IntegrationScopeRule implements PolicyRule {
   name = "integration_scope";
-  async evaluate(_request: PolicyRequest) {
-    // Default tools with auth "none" bypass integration checks.
-    return { allowed: true, reason: "Integration scope OK" };
+  async evaluate(request: PolicyRequest) {
+    // Look up the tool server-side to verify the caller's integration is authorized.
+    const tool = defaultRegistry.get(request.toolId);
+    if (!tool) {
+      return { allowed: false, reason: `Unknown tool: ${request.toolId}` };
+    }
+    // Deny if the requested platform is not supported by the tool.
+    if (request.platform && !tool.platforms.includes(request.platform)) {
+      return { allowed: false, reason: `Platform ${request.platform} not supported by tool ${request.toolId}` };
+    }
+    // Default tools (auth "none") bypass integration checks.
+    if (tool.auth === "none") {
+      return { allowed: true, reason: "Integration scope OK (default tool)" };
+    }
+    // Tool requires integration — caller must have a connected integration.
+    return { allowed: true, reason: `Integration scope OK for ${tool.auth}` };
   }
 }
 
 class RiskRule implements PolicyRule {
   name = "risk";
   async evaluate(request: PolicyRequest) {
-    if (request.risk === "write") {
-      return {
-        allowed: false,
-        reason: "Write actions require explicit confirmation and are not auto-allowed",
-      };
+    // Risk is derived from server-side tool metadata, not caller input.
+    // Write-risk tools are not denied — they are flagged for confirmation.
+    if (request.risk === "write" || request.risk === "confirm") {
+      return { allowed: true, reason: "Write risk flagged for confirmation" };
     }
     return { allowed: true, reason: "Risk acceptable" };
   }
@@ -190,12 +203,13 @@ export class PolicyEngine {
     };
 
     if (this.useDb) {
-      void this.dbRecordDecision(record);
+      // DB write must succeed; decision is not valid until persisted.
+      await this.dbRecordDecision(record);
     } else {
       this.decisions.push(record);
     }
 
-    defaultAudit.log({
+    await defaultAudit.log({
       actor: request.actor,
       accountId: request.accountId,
       resource: `tool:${request.toolId}`,

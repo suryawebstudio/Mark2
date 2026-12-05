@@ -150,7 +150,7 @@ export class AuditLogger {
     return parseInt(rows[0]?.count ?? "0", 10);
   }
 
-  log(event: Omit<AuditEvent, "id" | "when">): AuditEvent {
+  async log(event: Omit<AuditEvent, "id" | "when">): Promise<AuditEvent> {
     const auditEvent: AuditEvent = {
       id: randomUUID(),
       when: new Date().toISOString(),
@@ -162,14 +162,22 @@ export class AuditLogger {
     this.events.unshift(auditEvent);
     if (this.events.length > this.maxEvents) this.events.pop();
 
-    // Persist to PostgreSQL (fire-and-forget; failures are logged, not thrown).
+    // Persist to PostgreSQL — must succeed, never fire-and-forget.
     if (this.useDb) {
-      this.dbLog(auditEvent).catch((err) => {
-        console.error("[audit] failed to persist event:", err.message);
-      });
+      await this.dbLog(auditEvent);
     }
 
     return auditEvent;
+  }
+
+  async listAsync(filter?: {
+    actor?: string;
+    accountId?: UserId;
+    resource?: string;
+    action?: string;
+  }): Promise<AuditEvent[]> {
+    if (this.useDb) return this.dbList(filter);
+    return Promise.resolve(this.list(filter));
   }
 
   list(filter?: {
@@ -178,7 +186,6 @@ export class AuditLogger {
     resource?: string;
     action?: string;
   }): AuditEvent[] {
-    // Prefer in-memory buffer for immediate consistency; DB is the source of truth on restart.
     let result = [...this.events];
     if (filter?.actor) result = result.filter((e) => e.actor === filter.actor);
     if (filter?.accountId) result = result.filter((e) => e.accountId === filter.accountId);
@@ -187,23 +194,11 @@ export class AuditLogger {
     return result;
   }
 
-  /** Asynchronously list from PostgreSQL (source of truth). */
-  async listFromDb(filter?: {
-    actor?: string;
-    accountId?: UserId;
-    resource?: string;
-    action?: string;
-  }): Promise<AuditEvent[]> {
-    if (this.useDb) return this.dbList(filter);
-    return this.list(filter);
-  }
-
   get(id: string): AuditEvent | undefined {
     return this.events.find((e) => e.id === id);
   }
 
-  /** Asynchronously get from PostgreSQL. */
-  async getFromDb(id: string): Promise<AuditEvent | undefined> {
+  async getAsync(id: string): Promise<AuditEvent | undefined> {
     if (this.useDb) return this.dbGet(id);
     return this.get(id);
   }
@@ -212,8 +207,7 @@ export class AuditLogger {
     return this.events.length;
   }
 
-  /** Asynchronously count from PostgreSQL. */
-  async countFromDb(): Promise<number> {
+  async countAsync(): Promise<number> {
     if (this.useDb) return this.dbCount();
     return this.count();
   }

@@ -16,6 +16,7 @@ import { defaultApprovals } from "../../../packages/approvals/src/index.ts";
 import { defaultHandoff } from "../../../packages/approvals/src/index.ts";
 import { defaultVision } from "../../../packages/vision/src/index.ts";
 import { defaultConnected } from "../../../packages/connected/src/index.ts";
+import { defaultModelGateway } from "../../../packages/model-gateway/src/index.ts";
 import { defaultObservability } from "../../../packages/observability/src/index.ts";
 import { defaultEmergencyStop } from "../../../packages/orchestrator/src/index.ts";
 import { defaultIdempotency } from "../../../packages/cache/src/index.ts";
@@ -462,14 +463,14 @@ export function createApp() {
   // ---------------------------------------------------------------------------
 
   // Register a new device (generates an out-of-band pairing code).
-  app.post("/v1/auth/devices/register", requireAuth, (req, res) => {
+  app.post("/v1/auth/devices/register", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     const accountId = enforceAccountId(ctx);
     if (!accountId) return res.status(400).json({ error: "No account associated with session" });
     const { platform, publicKey } = req.body as { platform?: string; publicKey?: string };
     if (!platform) return res.status(400).json({ error: "Missing platform" });
     try {
-      const { device, pairingCode, pairingCodeExpiresAt } = defaultAuth.registerDevice({
+      const { device, pairingCode, pairingCodeExpiresAt } = await defaultAuth.registerDevice({
         userId: ctx.userId,
         accountId,
         platform,
@@ -530,7 +531,7 @@ export function createApp() {
   app.post("/v1/conversation", requireAuth, async (req, res) => {
     const { text, conversationId } = req.body as { text?: string; conversationId?: string };
     const ctx = req.authContext!;
-    defaultEmergencyStop.requireNotStopped();
+    await defaultEmergencyStop.requireNotStopped();
 
     if (!text) return res.status(400).json({ error: "Missing text" });
 
@@ -676,11 +677,11 @@ export function createApp() {
   });
 
   // Start OAuth flow for a provider
-  app.post("/v1/integrations/connect", requireAuth, (req, res) => {
+  app.post("/v1/integrations/connect", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     const { provider, redirectUri } = req.body as { provider?: string; redirectUri?: string };
     if (!provider) return res.status(400).json({ error: "Missing provider" });
-    const client = defaultIntegrations.create({
+    const client = await defaultIntegrations.create({
       userId: ctx.userId,
       accountId: ctx.accountId,
       integrationId: `int_${crypto.randomUUID()}` as any,
@@ -706,7 +707,7 @@ export function createApp() {
     if (!entry || entry.userId !== ctx.userId || entry.provider !== provider) {
       return res.status(400).json({ error: "Invalid OAuth state" });
     }
-    const client = defaultIntegrations.create({
+    const client = await defaultIntegrations.create({
       userId: ctx.userId,
       accountId: ctx.accountId,
       integrationId: `int_${crypto.randomUUID()}` as any,
@@ -729,7 +730,7 @@ export function createApp() {
     const client = defaultIntegrations.get(ctx.userId, provider);
     if (!client) return res.status(404).json({ error: "Integration not connected" });
     await client.disconnect();
-    defaultIntegrations.remove(ctx.userId, provider);
+    await defaultIntegrations.remove(ctx.userId, provider);
     await defaultAuth.revokeIntegrationToken(ctx.userId, provider);
     res.json({ disconnected: true, provider });
   });
@@ -737,7 +738,7 @@ export function createApp() {
   // Execute an integration-backed tool
   app.post("/v1/integrations/execute", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    defaultEmergencyStop.requireNotStopped();
+    await defaultEmergencyStop.requireNotStopped();
     const { toolId, input } = req.body as { toolId?: string; input?: unknown };
     if (!toolId) return res.status(400).json({ error: "Missing toolId" });
     const tool = defaultRegistry.get(toolId);
@@ -793,7 +794,7 @@ export function createApp() {
   // ---------------------------------------------------------------------------
   app.post("/v1/knowledge/ingest", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    defaultEmergencyStop.requireNotStopped();
+    await defaultEmergencyStop.requireNotStopped();
     const { source, title, content, contentType, accountId: bodyAccountId } = req.body as {
       source?: string; title?: string; content?: string; contentType?: string;
       accountId?: string;
@@ -899,7 +900,7 @@ export function createApp() {
   // ---------------------------------------------------------------------------
   app.post("/v1/analytics/metrics", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    defaultEmergencyStop.requireNotStopped();
+    await defaultEmergencyStop.requireNotStopped();
     const { id, name, formula, unit, currency, timezone, fiscalPeriod, source, owner } = req.body as {
       id?: string; name?: string; formula?: string; unit?: string; currency?: string;
       timezone?: string; fiscalPeriod?: string; source?: string; owner?: string;
@@ -918,7 +919,7 @@ export function createApp() {
     const key = outcome.key;
 
     try {
-      defaultAnalytics.registerMetric({
+      await defaultAnalytics.registerMetric({
         id: id as any,
         userId: ctx.userId,
         accountId: ctx.accountId,
@@ -940,7 +941,7 @@ export function createApp() {
     }
   });
 
-  app.post("/v1/analytics/metrics/:id/value", requireAuth, (req, res) => {
+  app.post("/v1/analytics/metrics/:id/value", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     const { value, asOf, dateRangeStart, dateRangeEnd, assumptions, isForecast } = req.body as {
       value?: number; asOf?: string; dateRangeStart?: string; dateRangeEnd?: string;
@@ -949,7 +950,7 @@ export function createApp() {
     if (value === undefined || !asOf || !dateRangeStart || !dateRangeEnd) {
       return res.status(400).json({ error: "Missing value fields" });
     }
-    defaultAnalytics.recordValue({
+    await defaultAnalytics.recordValue({
       id: crypto.randomUUID(),
       metricId: req.params.id as any,
       value,
@@ -993,12 +994,12 @@ export function createApp() {
     }
   });
 
-  app.post("/v1/analytics/report", requireAuth, (req, res) => {
+  app.post("/v1/analytics/report", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     const { title, metrics } = req.body as { title?: string; metrics?: any[] };
     if (!title || !metrics) return res.status(400).json({ error: "Missing title or metrics" });
     try {
-      const report = defaultAnalytics.buildReport({ userId: ctx.userId, accountId: ctx.accountId, title, metrics });
+      const report = await defaultAnalytics.buildReport({ userId: ctx.userId, accountId: ctx.accountId, title, metrics });
       res.json({ report });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
@@ -1081,7 +1082,7 @@ export function createApp() {
 
   app.post("/v1/routines/:id/execute", requireAuth, async (_req, res) => {
     const ctx = _req.authContext!;
-    defaultEmergencyStop.requireNotStopped();
+    await defaultEmergencyStop.requireNotStopped();
     const { idempotencyKey } = _req.body as { idempotencyKey?: string };
     try {
       const out = await defaultRoutines.executeRoutine(_req.params.id, ctx.userId, { idempotencyKey, accountId: ctx.accountId });
@@ -1253,12 +1254,12 @@ export function createApp() {
     }
   });
 
-  app.post("/v1/vision/security-check/start", requireAuth, (req, res) => {
+  app.post("/v1/vision/security-check/start", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     const { deviceId, durationMinutes } = req.body as { deviceId?: string; durationMinutes?: number };
     if (!deviceId) return res.status(400).json({ error: "Missing deviceId" });
     try {
-      const mode = defaultVision.startSecurityCheck({
+      const mode = await defaultVision.startSecurityCheck({
         userId: ctx.userId,
         accountId: ctx.accountId,
         deviceId: deviceId as any,
@@ -1270,27 +1271,27 @@ export function createApp() {
     }
   });
 
-  app.post("/v1/vision/security-check/:modeId/stop", requireAuth, (_req, res) => {
+  app.post("/v1/vision/security-check/:modeId/stop", requireAuth, async (_req, res) => {
     const ctx = _req.authContext!;
-    const mode = defaultVision.stopSecurityCheck(_req.params.modeId, ctx.userId, ctx.accountId);
+    const mode = await defaultVision.stopSecurityCheck(_req.params.modeId, ctx.userId, ctx.accountId);
     if (!mode) return res.status(404).json({ error: "Security check not found" });
     res.json({ mode });
   });
 
-  app.get("/v1/vision/security-checks", requireAuth, (_req, res) => {
+  app.get("/v1/vision/security-checks", requireAuth, async (_req, res) => {
     const ctx = _req.authContext!;
-    const modes = defaultVision.listSecurityChecks(ctx.userId, ctx.accountId);
+    const modes = await defaultVision.listSecurityChecks(ctx.userId, ctx.accountId);
     res.json({ modes });
   });
 
-  app.post("/v1/vision/sensor", requireAuth, (req, res) => {
+  app.post("/v1/vision/sensor", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     const { deviceId, sensorType, value, unit, thresholdBreach } = req.body as {
       deviceId?: string; sensorType?: string; value?: any; unit?: string; thresholdBreach?: boolean;
     };
     if (!deviceId || !sensorType) return res.status(400).json({ error: "Missing deviceId or sensorType" });
     try {
-      const reading = defaultVision.recordSensorReading({
+      const reading = await defaultVision.recordSensorReading({
         deviceId: deviceId as any,
         accountId: ctx.accountId,
         sensorType,
@@ -1304,21 +1305,21 @@ export function createApp() {
     }
   });
 
-  app.get("/v1/vision/sensors/:deviceId", requireAuth, (_req, res) => {
+  app.get("/v1/vision/sensors/:deviceId", requireAuth, async (_req, res) => {
     const ctx = _req.authContext!;
-    const readings = defaultVision.listSensorReadings(_req.params.deviceId as any, ctx.accountId);
+    const readings = await defaultVision.listSensorReadings(_req.params.deviceId as any, ctx.accountId);
     res.json({ readings });
   });
 
   // ---------------------------------------------------------------------------
   // Phase 6: Connected environments
   // ---------------------------------------------------------------------------
-  app.post("/v1/connected/devices", requireAuth, (req, res) => {
+  app.post("/v1/connected/devices", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     const { type, platform } = req.body as { type?: string; platform?: string };
     if (!type || !platform) return res.status(400).json({ error: "Missing type or platform" });
     try {
-      const device = defaultConnected.registerDevice({
+      const device = await defaultConnected.registerDevice({
         userId: ctx.userId,
         accountId: ctx.accountId,
         type: type as any,
@@ -1338,7 +1339,7 @@ export function createApp() {
 
   app.post("/v1/connected/devices/:deviceId/command", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    defaultEmergencyStop.requireNotStopped();
+    await defaultEmergencyStop.requireNotStopped();
     const { command, parameters, risk } = req.body as {
       command?: string; parameters?: any; risk?: string;
     };
@@ -1389,16 +1390,16 @@ export function createApp() {
     }
   });
 
-  app.post("/v1/connected/devices/:deviceId/emergency-stop", requireAuth, (_req, res) => {
+  app.post("/v1/connected/devices/:deviceId/emergency-stop", requireAuth, async (_req, res) => {
     const ctx = _req.authContext!;
-    const device = defaultConnected.emergencyStop(_req.params.deviceId, ctx.userId, ctx.accountId);
+    const device = await defaultConnected.emergencyStop(_req.params.deviceId, ctx.userId, ctx.accountId);
     if (!device) return res.status(404).json({ error: "Device not found" });
     res.json({ device, emergencyStop: true });
   });
 
-  app.post("/v1/connected/devices/:deviceId/clear-emergency-stop", requireAuth, (_req, res) => {
+  app.post("/v1/connected/devices/:deviceId/clear-emergency-stop", requireAuth, async (_req, res) => {
     const ctx = _req.authContext!;
-    const device = defaultConnected.clearEmergencyStop(_req.params.deviceId, ctx.userId, ctx.accountId);
+    const device = await defaultConnected.clearEmergencyStop(_req.params.deviceId, ctx.userId, ctx.accountId);
     if (!device) return res.status(404).json({ error: "Device not found" });
     res.json({ device, emergencyStop: false });
   });
@@ -1411,11 +1412,11 @@ export function createApp() {
   // ---------------------------------------------------------------------------
   // Phase 7: Observability
   // ---------------------------------------------------------------------------
-  app.post("/v1/observability/metrics", requireAuth, (req, res) => {
+  app.post("/v1/observability/metrics", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     const { name, value, labels } = req.body as { name?: string; value?: number; labels?: any };
     if (!name || value === undefined) return res.status(400).json({ error: "Missing name or value" });
-    defaultObservability.recordMetric(name, value, labels ?? {}, ctx.accountId);
+    await defaultObservability.recordMetric(name, value, labels ?? {}, ctx.accountId);
     res.json({ recorded: true });
   });
 
@@ -1426,13 +1427,13 @@ export function createApp() {
     res.json({ metrics });
   });
 
-  app.post("/v1/observability/logs", requireAuth, (req, res) => {
+  app.post("/v1/observability/logs", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     const { level, message, service, labels } = req.body as {
       level?: string; message?: string; service?: string; labels?: any;
     };
     if (!level || !message || !service) return res.status(400).json({ error: "Missing fields" });
-    defaultObservability.log(level as any, message, service, labels ?? {}, ctx.accountId);
+    await defaultObservability.log(level as any, message, service, labels ?? {}, ctx.accountId);
     res.json({ logged: true });
   });
 
@@ -1443,7 +1444,7 @@ export function createApp() {
     res.json({ logs });
   });
 
-  app.post("/v1/observability/health", requireAuth, (req, res) => {
+  app.post("/v1/observability/health", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     const { service, status, latencyMs, checks } = req.body as {
       service?: string; status?: string; latencyMs?: number; checks?: any[];
@@ -1459,7 +1460,7 @@ export function createApp() {
       accountId: ctx.accountId,
       timestamp: new Date().toISOString(),
     };
-    defaultObservability.setHealth(service, health, ctx.accountId);
+    await defaultObservability.setHealth(service, health, ctx.accountId);
     res.json({ health });
   });
 
@@ -1469,11 +1470,11 @@ export function createApp() {
     res.json({ health });
   });
 
-  app.post("/v1/observability/alerts", requireAuth, (req, res) => {
+  app.post("/v1/observability/alerts", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     const { rule, severity, message } = req.body as { rule?: string; severity?: string; message?: string };
     if (!rule || !severity || !message) return res.status(400).json({ error: "Missing alert fields" });
-    const alert = defaultObservability.triggerAlert(rule, severity as any, message, ctx.accountId);
+    const alert = await defaultObservability.triggerAlert(rule, severity as any, message, ctx.accountId);
     res.json({ alert });
   });
 
@@ -1484,8 +1485,8 @@ export function createApp() {
     res.json({ alerts });
   });
 
-  app.post("/v1/observability/alerts/:id/resolve", requireAuth, (_req, res) => {
-    const alert = defaultObservability.resolveAlert(_req.params.id);
+  app.post("/v1/observability/alerts/:id/resolve", requireAuth, async (_req, res) => {
+    const alert = await defaultObservability.resolveAlert(_req.params.id);
     if (!alert) return res.status(404).json({ error: "Alert not found" });
     res.json({ alert });
   });
@@ -1493,23 +1494,59 @@ export function createApp() {
   // ---------------------------------------------------------------------------
   // Phase 12: Emergency stop / kill switch
   // ---------------------------------------------------------------------------
-  app.get("/v1/emergency-stop/status", requireAuth, (_req, res) => {
-    const state = defaultEmergencyStop.getState();
+  app.get("/v1/emergency-stop/status", requireAuth, async (_req, res) => {
+    const state = await defaultEmergencyStop.getState();
     res.json({ emergencyStop: state });
   });
 
-  app.post("/v1/emergency-stop/activate", requireAuth, (req, res) => {
+  app.post("/v1/emergency-stop/activate", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     const { reason } = req.body as { reason?: string };
-    defaultEmergencyStop.requireNotStopped(); // idempotent: activating when already active is allowed
-    const state = defaultEmergencyStop.activate(ctx.session.id, reason);
+    await defaultEmergencyStop.requireNotStopped(); // idempotent: activating when already active is allowed
+    const state = await defaultEmergencyStop.activate(ctx.session.id, reason);
     res.json({ emergencyStop: state, activated: true });
   });
 
-  app.post("/v1/emergency-stop/clear", requireAuth, (req, res) => {
+  app.post("/v1/emergency-stop/clear", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
-    const state = defaultEmergencyStop.clear(ctx.session.id);
+    const state = await defaultEmergencyStop.clear(ctx.session.id);
     res.json({ emergencyStop: state, cleared: true });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Phase 17: Model gateway
+  // ---------------------------------------------------------------------------
+  app.post("/v1/model/chat", requireAuth, async (req, res) => {
+    const ctx = req.authContext!;
+    await defaultEmergencyStop.requireNotStopped();
+    const { model, messages, temperature, maxTokens, stream } = req.body as {
+      model?: string; messages?: any[]; temperature?: number; maxTokens?: number; stream?: boolean;
+    };
+    if (!model || !messages) return res.status(400).json({ error: "Missing model or messages" });
+    try {
+      const response = await defaultModelGateway.chat({
+        model,
+        messages,
+        temperature,
+        maxTokens,
+        stream: stream ?? false,
+        accountId: ctx.accountId,
+      });
+      res.json({ response, idempotencyKey: response.id });
+    } catch (err: any) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.get("/v1/model/calls", requireAuth, async (_req, res) => {
+    const ctx = _req.authContext!;
+    const calls = await defaultModelGateway.listCallsAsync(ctx.accountId);
+    res.json({ calls });
+  });
+
+  app.get("/v1/model/metrics", requireAuth, async (_req, res) => {
+    const metrics = defaultModelGateway.getMetrics();
+    res.json({ metrics });
   });
 
   return app;

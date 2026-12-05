@@ -156,6 +156,64 @@ export class AnalyticsEngine {
     );
   }
 
+  private async dbListDashboards(userId?: UserId, accountId?: AccountId): Promise<Dashboard[]> {
+    if (!this.database) return [];
+    let sql = `SELECT id, user_id AS "userId", account_id AS "accountId", title, widgets, updated_at AS "updatedAt"
+               FROM analytics_dashboards`;
+    const params: unknown[] = [];
+    const conditions: string[] = [];
+    if (userId) {
+      conditions.push(`user_id = $${params.length + 1}`);
+      params.push(userId);
+    }
+    if (accountId) {
+      conditions.push(`account_id = $${params.length + 1}`);
+      params.push(accountId);
+    }
+    if (conditions.length > 0) sql += ` WHERE ` + conditions.join(" AND ");
+    sql += ` ORDER BY id`;
+    const rows = await this.database.query<Dashboard & { user_id: string; account_id?: string }>(sql, params);
+    return rows.map((r) => ({
+      id: r.id,
+      userId: r.userId,
+      accountId: r.accountId,
+      title: r.title,
+      widgets: typeof r.widgets === "string" ? JSON.parse(r.widgets) : r.widgets,
+      updatedAt: r.updatedAt,
+    }));
+  }
+
+  private async dbListReports(userId?: UserId, accountId?: AccountId): Promise<Report[]> {
+    if (!this.database) return [];
+    let sql = `SELECT id, user_id AS "userId", account_id AS "accountId", title, sections,
+                      generated_at AS "generatedAt", sources, assumptions, human_review_required AS "humanReviewRequired"
+               FROM analytics_reports`;
+    const params: unknown[] = [];
+    const conditions: string[] = [];
+    if (userId) {
+      conditions.push(`user_id = $${params.length + 1}`);
+      params.push(userId);
+    }
+    if (accountId) {
+      conditions.push(`account_id = $${params.length + 1}`);
+      params.push(accountId);
+    }
+    if (conditions.length > 0) sql += ` WHERE ` + conditions.join(" AND ");
+    sql += ` ORDER BY id`;
+    const rows = await this.database.query<Report & { user_id: string; account_id?: string; sections: unknown; sources: unknown; assumptions: unknown }>(sql, params);
+    return rows.map((r) => ({
+      id: r.id,
+      userId: r.userId,
+      accountId: r.accountId,
+      title: r.title,
+      sections: typeof r.sections === "string" ? JSON.parse(r.sections) : r.sections,
+      generatedAt: r.generatedAt,
+      sources: typeof r.sources === "string" ? JSON.parse(r.sources) : r.sources,
+      assumptions: typeof r.assumptions === "string" ? JSON.parse(r.assumptions) : r.assumptions,
+      humanReviewRequired: r.humanReviewRequired,
+    }));
+  }
+
   private async dbListMetrics(userId?: UserId, accountId?: AccountId): Promise<MetricDefinition[]> {
     if (!this.database) return [];
     let sql = `SELECT id, user_id AS "userId", account_id AS "accountId", name, formula,
@@ -191,16 +249,21 @@ export class AnalyticsEngine {
     }));
   }
 
-  private async dbListValues(metricId: string, accountId?: AccountId): Promise<MetricValue[]> {
+  private async dbListValues(metricId: string, accountId?: AccountId, userId?: UserId): Promise<MetricValue[]> {
     if (!this.database) return [];
     let sql = `SELECT id, metric_id AS "metricId", account_id AS "accountId", value, as_of AS "asOf",
                      date_range_start AS "dateRangeStart", date_range_end AS "dateRangeEnd",
                      source, assumptions, is_forecast AS "isForecast"
                FROM analytics_metric_values WHERE metric_id = $1`;
     const params: unknown[] = [metricId];
+    let paramIdx = 2;
     if (accountId) {
-      sql += ` AND account_id = $2`;
+      sql += ` AND account_id = $${paramIdx++}`;
       params.push(accountId);
+    }
+    if (userId) {
+      sql += ` AND user_id = $${paramIdx++}`;
+      params.push(userId);
     }
     sql += ` ORDER BY as_of`;
     const rows = await this.database.query<MetricValue & {
@@ -224,12 +287,20 @@ export class AnalyticsEngine {
   // Register a metric definition. Tenant isolation via accountId.
   // ------------------------------------------------------------------
 
-  registerMetric(metric: MetricDefinition): void {
+  async registerMetric(metric: MetricDefinition): Promise<void> {
     if (this.useDb) {
-      void this.dbRegisterMetric(metric);
+      // DB write must succeed; metric is not valid until persisted.
+      await this.dbRegisterMetric(metric);
     } else {
       this.metrics.set(metric.id, metric);
     }
+  }
+
+  async listMetricsAsync(userId?: UserId, accountId?: AccountId): Promise<MetricDefinition[]> {
+    if (this.useDb) {
+      return this.dbListMetrics(userId, accountId);
+    }
+    return Promise.resolve(this.listMetrics(userId, accountId));
   }
 
   listMetrics(userId?: UserId, accountId?: AccountId): MetricDefinition[] {
@@ -242,13 +313,6 @@ export class AnalyticsEngine {
       if (accountId && (!m.accountId || m.accountId !== accountId)) return false;
       return true;
     });
-  }
-
-  async listMetricsAsync(userId?: UserId, accountId?: AccountId): Promise<MetricDefinition[]> {
-    if (this.useDb) {
-      return this.dbListMetrics(userId, accountId);
-    }
-    return Promise.resolve(this.listMetrics(userId, accountId));
   }
 
   getMetric(id: string): MetricDefinition | undefined {
@@ -264,21 +328,14 @@ export class AnalyticsEngine {
   }
 
   // Record an authoritative metric value (from an integration, never fabricated).
-  recordValue(value: MetricValue): void {
+  async recordValue(value: MetricValue): Promise<void> {
     if (this.useDb) {
-      void this.dbRecordValue(value);
+      // DB write must succeed; value is not valid until persisted.
+      await this.dbRecordValue(value);
     } else {
       const list = this.values.get(value.metricId) ?? [];
       list.push(value);
       this.values.set(value.metricId, list);
-    }
-  }
-
-  async recordValueAsync(value: MetricValue): Promise<void> {
-    if (this.useDb) {
-      await this.dbRecordValue(value);
-    } else {
-      this.recordValue(value);
     }
   }
 
@@ -299,29 +356,32 @@ export class AnalyticsEngine {
 
   async queryAsync(query: MetricQuery): Promise<MetricValue[]> {
     if (this.useDb) {
-      return this.dbListValues(query.metric, query.accountId as AccountId | undefined);
+      return this.dbListValues(query.metric, query.accountId as AccountId | undefined, query.userId as UserId);
     }
     return Promise.resolve(this.query(query));
   }
 
   // Build a read-only report from queried metrics. Preserves sources & assumptions.
-  buildReport(input: {
+  async buildReport(input: {
     userId: UserId;
     accountId?: AccountId;
     title: string;
     metrics: Array<{ metricId: string; dateRangeStart: string; dateRangeEnd: string; filters?: Record<string, unknown> }>;
-  }): Report {
-    const sections = input.metrics.map((m) => {
-      // Use sync query for in-memory; in DB mode we can't easily get values here.
-      const values = this.query({
+  }): Promise<Report> {
+    const sections: Array<{ metric: string; formula: string; unit: string; currency: string | undefined; values: MetricValue[]; source: string; assumptions: string[] }> = [];
+    for (const m of input.metrics) {
+      // Use async query so DB mode returns real values, not [].
+      const values = await this.queryAsync({
         userId: input.userId,
+        accountId: input.accountId,
         metric: m.metricId,
         dateRangeStart: m.dateRangeStart,
         dateRangeEnd: m.dateRangeEnd,
         filters: m.filters ?? {},
       });
-      const metric = this.metrics.get(m.metricId)!;
-      return {
+      const metric = this.metrics.get(m.metricId) ?? (await this.getMetricAsync(m.metricId));
+      if (!metric) throw new Error(`Unknown metric: ${m.metricId}`);
+      sections.push({
         metric: metric.name,
         formula: metric.formula,
         unit: metric.unit,
@@ -329,8 +389,8 @@ export class AnalyticsEngine {
         values,
         source: metric.source,
         assumptions: [`Metric computed from authoritative source: ${metric.source}`],
-      };
-    });
+      });
+    }
     const report: Report = {
       id: crypto.randomUUID(),
       userId: input.userId,
@@ -343,7 +403,8 @@ export class AnalyticsEngine {
       humanReviewRequired: false,
     };
     if (this.useDb) {
-      void this.dbCreateReport(report);
+      // DB write must succeed; report is not valid until persisted.
+      await this.dbCreateReport(report);
     } else {
       this.reports.set(report.id, report);
     }
@@ -387,13 +448,12 @@ export class AnalyticsEngine {
     };
   }
 
-  // Dashboard management
-  createDashboard(input: {
+  async createDashboard(input: {
     userId: UserId;
     accountId?: AccountId;
     title: string;
     widgets: unknown[];
-  }): Dashboard {
+  }): Promise<Dashboard> {
     const dashboard: Dashboard = {
       id: crypto.randomUUID(),
       userId: input.userId,
@@ -403,7 +463,8 @@ export class AnalyticsEngine {
       updatedAt: new Date().toISOString(),
     };
     if (this.useDb) {
-      void this.dbCreateDashboard(dashboard);
+      // DB write must succeed; dashboard is not valid until persisted.
+      await this.dbCreateDashboard(dashboard);
     } else {
       this.dashboards.set(dashboard.id, dashboard);
     }
@@ -421,6 +482,15 @@ export class AnalyticsEngine {
     });
   }
 
+  async listDashboardsAsync(userId?: UserId, accountId?: AccountId): Promise<Dashboard[]> {
+    if (this.useDb) {
+      // DB mode: query from database
+      const all = await this.dbListDashboards(userId, accountId);
+      return all;
+    }
+    return Promise.resolve(this.listDashboards(userId, accountId));
+  }
+
   listReports(userId?: UserId, accountId?: AccountId): Report[] {
     if (this.useDb) {
       return [];
@@ -430,6 +500,15 @@ export class AnalyticsEngine {
       if (accountId && r.accountId && r.accountId !== accountId) return false;
       return true;
     });
+  }
+
+  async listReportsAsync(userId?: UserId, accountId?: AccountId): Promise<Report[]> {
+    if (this.useDb) {
+      // DB mode: query from database
+      const all = await this.dbListReports(userId, accountId);
+      return all;
+    }
+    return Promise.resolve(this.listReports(userId, accountId));
   }
 }
 

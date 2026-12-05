@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { UserId, IntegrationId } from "../../schemas/src/index.ts";
+
 import { IntegrationClient, type IntegrationClientOptions, type IntegrationCapabilityDef } from "./base.ts";
 
 // ---------------------------------------------------------------------------
@@ -50,7 +50,7 @@ export class BrowserIntegration extends IntegrationClient {
     this.accessToken = undefined;
   }
 
-  async request(path: string, init: RequestInit = {}): Promise<unknown> {
+  async request(path: string, _init: RequestInit = {}): Promise<unknown> {
     throw new Error("Use typed search/open methods instead of raw request");
   }
 
