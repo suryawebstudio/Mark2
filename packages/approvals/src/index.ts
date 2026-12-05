@@ -19,7 +19,7 @@ export const ApprovalRequestSchema = z.object({
   idempotencyKey: z.string(),
   requestedAt: z.string().datetime(),
   expiresAt: z.string().datetime(),
-  context: z.unknown().default({}),
+  context: z.unknown().default({}).optional(),
 });
 export type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>;
 

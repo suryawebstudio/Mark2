@@ -4,7 +4,7 @@
 
 -- ======================================================================
 -- Routines (pre-authorized recurring task templates)
-// ======================================================================
+-- ======================================================================
 CREATE TABLE IF NOT EXISTS routines (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -34,7 +34,7 @@ CREATE INDEX IF NOT EXISTS idx_routines_enabled ON routines(enabled);
 
 -- ======================================================================
 -- Routine executions (audit log of routine runs)
-// ======================================================================
+-- ======================================================================
 CREATE TABLE IF NOT EXISTS routine_executions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   routine_id UUID NOT NULL REFERENCES routines(id) ON DELETE CASCADE,
@@ -54,7 +54,7 @@ CREATE INDEX IF NOT EXISTS idx_routine_executions_status ON routine_executions(s
 
 -- ======================================================================
 -- Approval requests (consequential action approvals)
-// ======================================================================
+-- ======================================================================
 CREATE TABLE IF NOT EXISTS approval_requests (
   action_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   actor TEXT NOT NULL,
@@ -76,7 +76,7 @@ CREATE INDEX IF NOT EXISTS idx_approval_requests_expires_at ON approval_requests
 
 -- ======================================================================
 -- Approval decisions
-// ======================================================================
+-- ======================================================================
 CREATE TABLE IF NOT EXISTS approval_decisions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   action_id UUID NOT NULL REFERENCES approval_requests(action_id) ON DELETE CASCADE,

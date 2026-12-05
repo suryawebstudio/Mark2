@@ -267,12 +267,12 @@ export class VisionService {
   }
 
   // Security Check mode
-  startSecurityCheck(input: {
+  async startSecurityCheck(input: {
     userId: UserId;
     accountId?: AccountId;
     deviceId: DeviceId;
     durationMinutes?: number;
-  }): SecurityCheckMode {
+  }): Promise<SecurityCheckMode> {
     const mode: SecurityCheckMode = {
       id: crypto.randomUUID(),
       userId: input.userId,
@@ -287,16 +287,29 @@ export class VisionService {
       alerts: [],
     };
     if (this.useDb) {
-      void this.dbStartSecurityCheck(mode);
+      // DB write must succeed; mode is not valid until persisted.
+      await this.dbStartSecurityCheck(mode);
     } else {
       this.securityModes.set(mode.id, mode);
     }
     return mode;
   }
 
-  stopSecurityCheck(modeId: string, userId: UserId, accountId?: AccountId): SecurityCheckMode | undefined {
+  async stopSecurityCheck(modeId: string, userId: UserId, accountId?: AccountId): Promise<SecurityCheckMode | undefined> {
     if (this.useDb) {
-      throw new Error("stopSecurityCheck not available in DB mode; use stopSecurityCheckAsync");
+      const all = await this.dbListSecurityChecks("");
+      const mode = all.find((m) => m.id === modeId);
+      if (!mode) return undefined;
+      if (mode.userId !== userId) return undefined;
+      if (accountId && (!mode.accountId || mode.accountId !== accountId)) return undefined;
+      const updated: SecurityCheckMode = { ...mode, active: false, stoppedAt: new Date().toISOString() };
+      if (this.database) {
+        await this.database.query(
+          `UPDATE vision_security_modes SET active = false, stopped_at = $2 WHERE id = $1`,
+          [modeId, updated.stoppedAt],
+        );
+      }
+      return updated;
     }
     const mode = this.securityModes.get(modeId);
     if (!mode) return undefined;
@@ -308,66 +321,33 @@ export class VisionService {
     return mode;
   }
 
-  async stopSecurityCheckAsync(modeId: string, userId: UserId, accountId?: AccountId): Promise<SecurityCheckMode | undefined> {
-    if (this.useDb) {
-      const all = await this.dbListSecurityChecks("");
-      const mode = all.find((m) => m.id === modeId);
-      if (!mode) return undefined;
-      if (mode.userId !== userId) return undefined;
-      if (accountId && (!mode.accountId || mode.accountId !== accountId)) return undefined;
-      const updated: SecurityCheckMode = { ...mode, active: false, stoppedAt: new Date().toISOString() };
-      if (this.database) {
-        void this.database.query(
-          `UPDATE vision_security_modes SET active = false, stopped_at = $2 WHERE id = $1`,
-          [modeId, updated.stoppedAt],
-        );
-      }
-      return updated;
-    }
-    return this.stopSecurityCheck(modeId, userId, accountId);
-  }
-
-  getSecurityCheck(modeId: string): SecurityCheckMode | undefined {
-    if (this.useDb) {
-      return undefined;
-    }
-    return this.securityModes.get(modeId);
-  }
-
-  async getSecurityCheckAsync(modeId: string): Promise<SecurityCheckMode | undefined> {
+  async getSecurityCheck(modeId: string): Promise<SecurityCheckMode | undefined> {
     if (this.useDb) {
       const all = await this.dbListSecurityChecks("");
       return all.find((m) => m.id === modeId);
     }
-    return this.getSecurityCheck(modeId);
+    return this.securityModes.get(modeId);
   }
 
-  listSecurityChecks(userId: UserId, accountId?: AccountId): SecurityCheckMode[] {
-    if (this.useDb) {
-      return [];
-    }
-    return Array.from(this.securityModes.values()).filter((m) => {
-      if (m.userId !== userId) return false;
-      if (accountId && m.accountId && m.accountId !== accountId) return false;
-      return true;
-    });
-  }
-
-  async listSecurityChecksAsync(userId: UserId, accountId?: AccountId): Promise<SecurityCheckMode[]> {
+  async listSecurityChecks(userId: UserId, accountId?: AccountId): Promise<SecurityCheckMode[]> {
     if (this.useDb) {
       return this.dbListSecurityChecks(userId, accountId);
     }
-    return Promise.resolve(this.listSecurityChecks(userId, accountId));
+    return Promise.resolve(Array.from(this.securityModes.values()).filter((m) => {
+      if (m.userId !== userId) return false;
+      if (accountId && m.accountId && m.accountId !== accountId) return false;
+      return true;
+    }));
   }
 
-  recordSensorReading(input: {
+  async recordSensorReading(input: {
     deviceId: DeviceId;
     accountId?: AccountId;
     sensorType: string;
     value: unknown;
     unit?: string;
     thresholdBreach?: boolean;
-  }): SensorReading {
+  }): Promise<SensorReading> {
     const reading: SensorReading = {
       id: crypto.randomUUID(),
       deviceId: input.deviceId,
@@ -379,7 +359,8 @@ export class VisionService {
       thresholdBreach: input.thresholdBreach ?? false,
     };
     if (this.useDb) {
-      void this.dbRecordSensorReading(reading);
+      // DB write must succeed; reading is not valid until persisted.
+      await this.dbRecordSensorReading(reading);
     } else {
       const list = this.sensorReadings.get(input.deviceId) ?? [];
       list.push(reading);
@@ -388,63 +369,24 @@ export class VisionService {
     return reading;
   }
 
-  async recordSensorReadingAsync(input: {
-    deviceId: DeviceId;
-    accountId?: AccountId;
-    sensorType: string;
-    value: unknown;
-    unit?: string;
-    thresholdBreach?: boolean;
-  }): Promise<SensorReading> {
-    if (this.useDb) {
-      const reading: SensorReading = {
-        id: crypto.randomUUID(),
-        deviceId: input.deviceId,
-        accountId: input.accountId,
-        sensorType: input.sensorType,
-        value: input.value,
-        unit: input.unit,
-        recordedAt: new Date().toISOString(),
-        thresholdBreach: input.thresholdBreach ?? false,
-      };
-      void this.dbRecordSensorReading(reading);
-      return reading;
-    }
-    return this.recordSensorReading(input);
-  }
-
-  listSensorReadings(deviceId: DeviceId, accountId?: AccountId): SensorReading[] {
-    if (this.useDb) {
-      return [];
-    }
-    const all = this.sensorReadings.get(deviceId) ?? [];
-    if (!accountId) return all;
-    return all.filter((r) => r.accountId === accountId);
-  }
-
-  async listSensorReadingsAsync(deviceId: DeviceId, accountId?: AccountId): Promise<SensorReading[]> {
+  async listSensorReadings(deviceId: DeviceId, accountId?: AccountId): Promise<SensorReading[]> {
     if (this.useDb) {
       return this.dbListSensorReadings(deviceId);
     }
-    return Promise.resolve(this.listSensorReadings(deviceId, accountId));
+    const all = this.sensorReadings.get(deviceId) ?? [];
+    if (!accountId) return Promise.resolve(all);
+    return Promise.resolve(all.filter((r) => r.accountId === accountId));
   }
 
-  listSnapshots(userId: UserId, accountId?: AccountId): CameraSnapshot[] {
-    if (this.useDb) {
-      return [];
-    }
-    return Array.from(this.snapshots.values()).filter((s) => {
-      if (s.userId !== userId) return false;
-      if (accountId && (!s.accountId || s.accountId !== accountId)) return false;
-      return true;
-    });
-  }
-
-  async listSnapshotsAsync(userId: UserId, accountId?: AccountId): Promise<CameraSnapshot[]> {
+  async listSnapshots(userId: UserId, accountId?: AccountId): Promise<CameraSnapshot[]> {
     if (this.useDb) {
       return this.dbListSnapshots(userId, accountId);
     }
-    return Promise.resolve(this.listSnapshots(userId, accountId));
+    return Promise.resolve(Array.from(this.snapshots.values()).filter((s) => {
+      if (s.userId !== userId) return false;
+      if (accountId && (!s.accountId || s.accountId !== accountId)) return false;
+      return true;
+    }));
   }
 }
 

@@ -70,14 +70,15 @@ export class IntegrationRegistry {
     this.factories.set(provider, factory);
   }
 
-  create(opts: IntegrationClientOptions): IntegrationClient {
+  async create(opts: IntegrationClientOptions): Promise<IntegrationClient> {
     const factory = this.factories.get(opts.provider);
     if (!factory) throw new Error(`No integration factory for provider: ${opts.provider}`);
     const client = factory(opts);
-    const key = `${opts.userId}:${opts.provider}`;
     if (this.useDb) {
-      void this.dbRegisterConnection(client.connection());
+      // DB write must succeed; never return a client that isn't persisted.
+      await this.dbRegisterConnection(client.connection());
     } else {
+      const key = `${opts.userId}:${opts.provider}`;
       this.clients.set(key, client);
     }
     return client;
@@ -155,9 +156,9 @@ export class IntegrationRegistry {
     return Promise.resolve(this.list(userId, accountId));
   }
 
-  remove(userId: UserId, provider: string): boolean {
+  async remove(userId: UserId, provider: string): Promise<boolean> {
     if (this.useDb) {
-      throw new Error("remove not available in DB mode; use removeAsync");
+      return this.removeAsync(userId, provider);
     }
     return this.clients.delete(`${userId}:${provider}`);
   }

@@ -349,7 +349,7 @@ export const Contracts = {
 // ---------------------------------------------------------------------------
 
 function parseBrandedId(schema: z.ZodTypeAny, input: unknown): string {
-  return schema.parse(input);
+  return schema.parse(input) as string;
 }
 
 /** Parse and validate a plain UUID string as a branded `Id`. */

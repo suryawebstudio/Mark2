@@ -1,0 +1,190 @@
+# MARK Production Operations
+
+## Overview
+
+This document covers production deployment, configuration, backup, and operational procedures for the MARK personal AI operating system.
+
+## Configuration
+
+### Environment Variables
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `NODE_ENV` | No | `development` | `production` enables secure defaults |
+| `PORT` | No | `4000` | API server port |
+| `DATABASE_URL` | No | (in-memory) | PostgreSQL connection string |
+| `REDIS_URL` | No | (in-memory) | Redis connection string |
+| `SESSION_SECRET` | Yes | — | Secret for signing session tokens |
+| `CSRF_SECRET` | Yes | — | Secret for CSRF token signing |
+| `BCRYPT_ROUNDS` | No | `12` | Password hashing cost factor |
+| `RATE_LIMIT_WINDOW_MS` | No | `60000` | Rate limit window in ms |
+| `RATE_LIMIT_MAX` | No | `100` | Max requests per window per IP |
+| `MODEL_GATEWAY_PROVIDER` | No | `mock` | `mock`\|`openai`\|`anthropic`\|`local` |
+| `MODEL_GATEWAY_API_KEY` | No | — | API key for real model provider |
+| `MODEL_GATEWAY_RATE_LIMIT_PER_MINUTE` | No | `60` | Model gateway requests per minute per account |
+| `AUDIT_MAX_EVENTS` | No | `10000` | Max in-memory audit events |
+| `OBSERVABILITY_MAX_POINTS` | No | `10000` | Max in-memory metrics |
+| `OBSERVABILITY_MAX_LOGS` | No | `10000` | Max in-memory log entries |
+
+### Security Defaults (Production)
+
+When `NODE_ENV=production`:
+
+- All cookies are `Secure`, `HttpOnly`, `SameSite=Strict`
+- CSRF tokens are required on all state-changing requests
+- Session tokens have shorter TTL
+- Rate limits are enforced per account and per IP
+- Model gateway defaults to `mock` mode — real provider requires explicit `MODEL_GATEWAY_PROVIDER` and `MODEL_GATEWAY_API_KEY`
+- Emergency stop is always available and cannot be disabled by AI
+- All write operations are idempotent where provider semantics allow
+- Audit logs are append-only and redact sensitive fields (passwords, tokens, secrets)
+
+## Database
+
+### PostgreSQL
+
+MARK supports dual-mode operation:
+- **With PostgreSQL**: All persistent state (users, sessions, tasks, audit events, tool executions, analytics, model gateway calls, side effects) is stored in PostgreSQL.
+- **Without PostgreSQL**: In-memory Maps are used. Data is lost on restart. Suitable for development and testing only.
+
+Migrations are in `packages/database/migrations/` and must be applied in order:
+
+```
+001_initial_schema.sql
+002_knowledge_rag_tables.sql
+003_routines_and_approvals.sql
+004_orchestrator_tables.sql
+005_analytics_connected_vision.sql
+006_integrations.sql
+007_cache_observability_policy_storage_tools.sql
+008_idempotency_columns.sql
+009_emergency_stop_state.sql
+010_model_gateway.sql
+011_side_effects.sql
+```
+
+### Redis
+
+Redis is used for distributed caching and rate limiting when configured. Without Redis, in-memory Maps are used (single-instance only).
+
+## Backup
+
+### Database Backups
+
+Regular PostgreSQL backups are required for production:
+
+```bash
+# Full backup
+pg_dump $DATABASE_URL > backup_$(date +%F).sql
+
+# Schema-only backup
+pg_dump --schema-only $DATABASE_URL > schema_$(date +%F).sql
+```
+
+### What to Back Up
+
+- All PostgreSQL data (users, sessions, tasks, audit events, side effects, analytics, model gateway calls, connected devices)
+- Uploaded documents (if using S3 or filesystem storage)
+- Configuration files (environment variables, secrets)
+
+### Backup Schedule
+
+- Full backup: Daily
+- Incremental: Hourly (via WAL archiving)
+- Retention: 30 days minimum
+
+### Restore
+
+```bash
+psql $DATABASE_URL < backup_2026-01-15.sql
+```
+
+## Audit
+
+### Audit Event Log
+
+All security-relevant operations are audited:
+- Authentication (login, logout, session revoke)
+- Authorization (policy decisions, denials)
+- Tool executions (success, failure, input/output redacted)
+- Side effects (execute, cancel, compensate)
+- Emergency stop (activate, clear)
+- Device operations (register, command, emergency stop)
+
+Audit events are redacted to remove sensitive fields (passwords, tokens, API keys, secrets) before storage.
+
+### Audit Retention
+
+- In-memory: Max 10,000 events (configurable via `AUDIT_MAX_EVENTS`)
+- PostgreSQL: No automatic cleanup — implement retention policy per compliance requirements
+
+## Emergency Stop
+
+The emergency stop kill switch is always available:
+- `POST /v1/emergency-stop/activate` — activates emergency stop (blocks all writes)
+- `POST /v1/emergency-stop/clear` — clears emergency stop (requires auth)
+- `GET /v1/emergency-stop/status` — check current state
+
+When active:
+- All tool executions are blocked
+- All side effects are blocked
+- All device commands are blocked
+- AI cannot disable emergency stop
+
+## Monitoring & Observability
+
+### Health Checks
+
+`GET /v1/observability/health` — service health status
+
+### Alerts
+
+`GET /v1/observability/alerts` — active alerts
+`POST /v1/observability/alerts` — trigger alert
+
+### Metrics
+
+`GET /v1/observability/metrics` — recorded metrics
+
+Key metrics to monitor:
+- `task_completion` — task success rate
+- `duplicate_action` — idempotent replay rate
+- `privacy_incident` — privacy violations
+- Rate limit hits
+- Emergency stop activations
+
+## Deployment
+
+### API Server
+
+```bash
+NODE_ENV=production PORT=4000 DATABASE_URL=postgres://... npm run start:api
+```
+
+### Web Frontend
+
+```bash
+cd apps/web
+npm run build
+# Serve dist/ with nginx or similar, proxying /api to the API server
+```
+
+### Docker (recommended)
+
+Use multi-stage builds. Do not include `node_modules` in the final image. Run as non-root user.
+
+## Security Checklist
+
+Before production deployment:
+
+- [ ] `SESSION_SECRET` and `CSRF_SECRET` are set to strong random values
+- [ ] `NODE_ENV=production`
+- [ ] PostgreSQL is configured with TLS
+- [ ] Redis is configured with TLS and authentication
+- [ ] Model gateway is in `mock` mode unless real provider is explicitly configured
+- [ ] All environment secrets are stored in a secret manager (not in code)
+- [ ] Database migrations have been applied
+- [ ] Backup strategy is tested
+- [ ] Emergency stop procedure is documented and tested
+- [ ] Audit log retention policy is defined
+- [ ] Rate limits are tuned for expected traffic

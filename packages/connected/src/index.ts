@@ -16,7 +16,7 @@ export const SmartDeviceSchema = z.object({
   accountId: z.string().uuid().optional(), // tenant boundary for isolation
   type: z.enum(["light", "thermostat", "lock", "alarm", "vehicle", "robot", "printer", "sensor", "camera"]),
   platform: PlatformSchema,
-  state: z.unknown().default({}), // device-specific state, not caller-trusted
+  state: z.unknown().optional().default({}), // device-specific state, not caller-trusted
   online: z.boolean().default(true),
   hardwareLocked: z.boolean().default(false),
   emergencyStop: z.boolean().default(false),
@@ -31,7 +31,7 @@ export const DeviceCommandSchema = z.object({
   userId: z.string().uuid(),
   accountId: z.string().uuid().optional(), // tenant boundary for isolation
   command: z.string(),
-  parameters: z.unknown().default({}),
+  parameters: z.unknown().default({}).optional(),
   risk: z.enum(["safe", "reversible", "consequential", "hazardous"]),
   requiresConfirmation: z.boolean(),
   executedAt: z.string().datetime(),
@@ -53,7 +53,7 @@ export const CommandDeviceInputSchema = z.object({
   userId: z.string().uuid(),
   accountId: z.string().uuid().optional(),
   command: z.string(),
-  parameters: z.unknown().default({}),
+  parameters: z.unknown().default({}).optional(),
   risk: z.enum(["safe", "reversible", "consequential", "hazardous"]).default("reversible"),
 });
 export type CommandDeviceInput = z.infer<typeof CommandDeviceInputSchema>;
@@ -174,7 +174,7 @@ export class ConnectedEnvironmentsService {
   // Register a device. Tenant isolation via accountId.
   // ------------------------------------------------------------------
 
-  registerDevice(input: RegisterDeviceInput): SmartDevice {
+  async registerDevice(input: RegisterDeviceInput): Promise<SmartDevice> {
     const device: SmartDevice = {
       id: crypto.randomUUID(),
       ...input,
@@ -187,7 +187,8 @@ export class ConnectedEnvironmentsService {
       lastUpdated: new Date().toISOString(),
     };
     if (this.useDb) {
-      void this.dbRegisterDevice(device);
+      // DB write must succeed; never return a device that isn't persisted.
+      await this.dbRegisterDevice(device);
     } else {
       this.devices.set(device.id, device);
     }
@@ -230,7 +231,7 @@ export class ConnectedEnvironmentsService {
   // Command a device. Hazardous/consequential actions require confirmation and
   // hardware-enforced limits; emergency stop always available.
   async commandDevice(input: CommandDeviceInput): Promise<DeviceCommand> {
-    const device = this.devices.get(input.deviceId);
+    const device = await this.getDeviceAsync(input.deviceId);
     if (!device) throw new Error(`Device not found: ${input.deviceId}`);
     if (device.userId !== input.userId) throw new Error("Unauthorized device access");
     if (!device.online) throw new Error(`Device ${device.id} is offline`);
@@ -260,7 +261,14 @@ export class ConnectedEnvironmentsService {
     if (!hazardous) {
       device.state = { ...(device.state as Record<string, unknown>), lastCommand: input.command, lastCommandAt: command.executedAt };
       device.lastUpdated = new Date().toISOString();
-      this.devices.set(device.id, device);
+      if (this.useDb) {
+        await this.database!.query(
+          `UPDATE connected_devices SET state = $2, last_updated = $3 WHERE id = $1`,
+          [device.id, JSON.stringify(device.state), device.lastUpdated],
+        );
+      } else {
+        this.devices.set(device.id, device);
+      }
     }
 
     if (this.useDb) {
@@ -274,21 +282,7 @@ export class ConnectedEnvironmentsService {
   }
 
   // Emergency stop - always available, AI cannot disable (spec section 13/15).
-  emergencyStop(deviceId: string, userId: UserId, accountId?: AccountId): SmartDevice | undefined {
-    if (this.useDb) {
-      throw new Error("emergencyStop not available in DB mode; use emergencyStopAsync");
-    }
-    const device = this.devices.get(deviceId);
-    if (!device || device.userId !== userId) return undefined;
-    if (accountId && (!device.accountId || device.accountId !== accountId)) return undefined;
-    device.emergencyStop = true;
-    device.hardwareLocked = true;
-    device.lastUpdated = new Date().toISOString();
-    this.devices.set(deviceId, device);
-    return device;
-  }
-
-  async emergencyStopAsync(deviceId: string, userId: UserId, accountId?: AccountId): Promise<SmartDevice | undefined> {
+  async emergencyStop(deviceId: string, userId: UserId, accountId?: AccountId): Promise<SmartDevice | undefined> {
     if (this.useDb) {
       // DB mode: load device and update via SQL
       const all = await this.dbListDevices("");
@@ -304,24 +298,17 @@ export class ConnectedEnvironmentsService {
       }
       return updated;
     }
-    return this.emergencyStop(deviceId, userId, accountId);
-  }
-
-  clearEmergencyStop(deviceId: string, userId: UserId, accountId?: AccountId): SmartDevice | undefined {
-    if (this.useDb) {
-      throw new Error("clearEmergencyStop not available in DB mode; use clearEmergencyStopAsync");
-    }
     const device = this.devices.get(deviceId);
     if (!device || device.userId !== userId) return undefined;
     if (accountId && (!device.accountId || device.accountId !== accountId)) return undefined;
-    device.emergencyStop = false;
-    device.hardwareLocked = false;
+    device.emergencyStop = true;
+    device.hardwareLocked = true;
     device.lastUpdated = new Date().toISOString();
     this.devices.set(deviceId, device);
     return device;
   }
 
-  async clearEmergencyStopAsync(deviceId: string, userId: UserId, accountId?: AccountId): Promise<SmartDevice | undefined> {
+  async clearEmergencyStop(deviceId: string, userId: UserId, accountId?: AccountId): Promise<SmartDevice | undefined> {
     if (this.useDb) {
       const all = await this.dbListDevices("");
       const device = all.find((d) => d.id === deviceId);
@@ -336,7 +323,14 @@ export class ConnectedEnvironmentsService {
       }
       return updated;
     }
-    return this.clearEmergencyStop(deviceId, userId, accountId);
+    const device = this.devices.get(deviceId);
+    if (!device || device.userId !== userId) return undefined;
+    if (accountId && (!device.accountId || device.accountId !== accountId)) return undefined;
+    device.emergencyStop = false;
+    device.hardwareLocked = false;
+    device.lastUpdated = new Date().toISOString();
+    this.devices.set(deviceId, device);
+    return device;
   }
 
   listCommands(deviceId: string, accountId?: AccountId): DeviceCommand[] {
@@ -355,19 +349,7 @@ export class ConnectedEnvironmentsService {
     return Promise.resolve(this.listCommands(deviceId));
   }
 
-  setDeviceOnline(deviceId: string, online: boolean): SmartDevice | undefined {
-    if (this.useDb) {
-      throw new Error("setDeviceOnline not available in DB mode; use setDeviceOnlineAsync");
-    }
-    const device = this.devices.get(deviceId);
-    if (!device) return undefined;
-    device.online = online;
-    device.lastUpdated = new Date().toISOString();
-    this.devices.set(deviceId, device);
-    return device;
-  }
-
-  async setDeviceOnlineAsync(deviceId: string, online: boolean): Promise<SmartDevice | undefined> {
+  async setDeviceOnline(deviceId: string, online: boolean): Promise<SmartDevice | undefined> {
     if (this.useDb) {
       const all = await this.dbListDevices("");
       const device = all.find((d) => d.id === deviceId);
@@ -381,7 +363,12 @@ export class ConnectedEnvironmentsService {
       }
       return updated;
     }
-    return this.setDeviceOnline(deviceId, online);
+    const device = this.devices.get(deviceId);
+    if (!device) return undefined;
+    device.online = online;
+    device.lastUpdated = new Date().toISOString();
+    this.devices.set(deviceId, device);
+    return device;
   }
 }
 

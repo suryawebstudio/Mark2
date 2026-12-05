@@ -235,7 +235,8 @@ export class ToolRegistry {
         createdAt: new Date().toISOString(),
       };
       if (this.useDb) {
-        void this.dbRecordExecution(record);
+        // DB write must succeed; never swallow persistence errors.
+        await this.dbRecordExecution(record);
       } else {
         this.executions.push(record);
       }
@@ -258,7 +259,8 @@ export class ToolRegistry {
       createdAt: new Date().toISOString(),
     };
     if (this.useDb) {
-      void this.dbRecordExecution(record);
+      // DB write must succeed; never swallow persistence errors.
+      await this.dbRecordExecution(record);
     } else {
       this.executions.push(record);
     }
@@ -294,7 +296,8 @@ export class ToolRegistry {
         createdAt: new Date().toISOString(),
       };
       if (this.useDb) {
-        void this.dbRecordExecution(record);
+        // DB write must succeed; never swallow persistence errors.
+        await this.dbRecordExecution(record);
       } else {
         this.executions.push(record);
       }
@@ -316,7 +319,8 @@ export class ToolRegistry {
       createdAt: new Date().toISOString(),
     };
     if (this.useDb) {
-      void this.dbRecordExecution(record);
+      // DB write must succeed; never swallow persistence errors.
+      await this.dbRecordExecution(record);
     } else {
       this.executions.push(record);
     }
