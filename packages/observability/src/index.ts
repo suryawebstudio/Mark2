@@ -245,7 +245,7 @@ export class ObservabilityService {
 
   getMetrics(name?: string, accountId?: AccountId): MetricPoint[] {
     if (this.useDb) {
-      return [];
+      throw new Error("getMetrics not available synchronously in DB mode; use getMetricsAsync");
     }
     let result = [...this.metrics];
     if (name) result = result.filter((m) => m.name === name);
@@ -286,7 +286,7 @@ export class ObservabilityService {
 
   getLogs(level?: LogEntry["level"], service?: string, accountId?: AccountId): LogEntry[] {
     if (this.useDb) {
-      return [];
+      throw new Error("getLogs not available synchronously in DB mode; use getLogsAsync");
     }
     let result = [...this.logs];
     if (level) result = result.filter((l) => l.level === level);
@@ -410,7 +410,7 @@ export class ObservabilityService {
 
   listAlerts(resolved?: boolean, accountId?: AccountId): Alert[] {
     if (this.useDb) {
-      return [];
+      throw new Error("listAlerts not available synchronously in DB mode; use listAlertsAsync");
     }
     let result = Array.from(this.alerts.values());
     if (resolved !== undefined) result = result.filter((a) => (a.resolvedAt ? true : false) === resolved);

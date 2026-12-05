@@ -55,9 +55,9 @@ export const CommandDeviceInputSchema = z.object({
   deviceId: z.string().uuid(),
   userId: z.string().uuid(),
   accountId: z.string().uuid().optional(),
-  command: z.string(),
+  command: z.string().min(1),
   parameters: z.unknown().default({}).optional(),
-  risk: z.enum(["safe", "reversible", "consequential", "hazardous"]).default("reversible"),
+  // Risk is derived server-side from the command registry, never from the caller.
 });
 export type CommandDeviceInput = z.infer<typeof CommandDeviceInputSchema>;
 

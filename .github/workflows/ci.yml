@@ -1,0 +1,59 @@
+name: MARK CI
+
+on:
+  push:
+    branches: [kilo/linear-crown-dh4, main]
+  pull_request:
+    branches: [kilo/linear-crown-dh4, main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify lockfile and manifest consistency
+        run: npm ls zod uuid
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Dependency audit (production)
+        run: npm audit --omit=dev
+
+      - name: Fail on any audit vulnerability
+        run: |
+          if [ "$(npm audit --omit=dev --json | jq '.vulnerabilities | length')" -gt 0 ]; then
+            echo "::error::Unresolved production vulnerabilities found"
+            exit 1
+          fi
+
+      - name: Check for unsafe production patterns
+        run: |
+          if grep -RInE 'req\.body as|req\.query as|req\.params as|as any|status: ["'"'"']executed' apps/api --include='*.ts'; then
+            echo "::error::Unsafe casts or fake execution status found in production API routes"
+            exit 1
+          fi
+          if grep -RInE 'void (this|default)|return \[\];|return undefined;|globalThis' packages --include='*.ts' | grep -v 'testing/src'; then
+            echo "::error::Fire-and-forget writes, empty DB-mode returns, or globalThis found in packages"
+            exit 1
+          fi

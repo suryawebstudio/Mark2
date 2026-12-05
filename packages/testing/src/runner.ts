@@ -1323,9 +1323,8 @@ async function runConnectedSuite(): Promise<TestSuiteResult> {
         const cmd = await defaultConnected.commandDevice({
           deviceId: d.id,
           userId: UUID1 as any,
-          command: "set_brightness",
+          command: "turn_on",
           parameters: { level: 50 },
-          risk: "safe",
         });
         assert((cmd.result as { status: string }).status === "sandbox_simulated", "command reports sandbox_simulated");
         assert(cmd.hardwareEnforced === false, "safe not hardware enforced");
@@ -1339,8 +1338,7 @@ async function runConnectedSuite(): Promise<TestSuiteResult> {
         const cmd = await defaultConnected.commandDevice({
           deviceId: d.id,
           userId: UUID1 as any,
-          command: "brake",
-          risk: "hazardous",
+          command: "lock",
         });
         assert(cmd.hardwareEnforced === true, "hazardous hardware enforced");
         assert(cmd.requiresConfirmation === true, "hazardous requires confirmation");
@@ -1385,8 +1383,7 @@ async function runConnectedSuite(): Promise<TestSuiteResult> {
         await defaultConnected.commandDevice({
           deviceId: d.id,
           userId: UUID1 as any,
-          command: "set_temp",
-          risk: "reversible",
+          command: "turn_off",
         });
         const cmds = defaultConnected.listCommands(d.id);
         assert(cmds.length >= 1, "commands listed");
@@ -2243,7 +2240,6 @@ async function runAdversarialSuite(): Promise<TestSuiteResult> {
             userId: UUID2 as any,
             command: "turn_on",
             parameters: {},
-            risk: "reversible",
           });
         }, "cross-user device command rejected");
       }),
@@ -2324,6 +2320,83 @@ async function runAdversarialSuite(): Promise<TestSuiteResult> {
           platform: "web",
         });
         assert(decision.decision === "deny", "unknown tool is denied");
+      }),
+
+      test("unknown device command is rejected", async () => {
+        const d = await defaultConnected.registerDevice({
+          userId: UUID1 as any,
+          type: "light",
+          platform: "web",
+        });
+        await assertThrowsAsync(async () => {
+          await defaultConnected.commandDevice({
+            deviceId: d.id,
+            userId: UUID1 as any,
+            command: "self_destruct",
+          });
+        }, "unknown command rejected");
+      }),
+
+      test("command not supported on device type is rejected", async () => {
+        const d = await defaultConnected.registerDevice({
+          userId: UUID1 as any,
+          type: "light",
+          platform: "web",
+        });
+        await assertThrowsAsync(async () => {
+          await defaultConnected.commandDevice({
+            deviceId: d.id,
+            userId: UUID1 as any,
+            command: "lock",
+          });
+        }, "lock command not supported on light device");
+      }),
+
+      test("command while device is emergency-stopped is rejected", async () => {
+        const d = await defaultConnected.registerDevice({
+          userId: UUID1 as any,
+          type: "light",
+          platform: "web",
+        });
+        await defaultConnected.emergencyStop(d.id, UUID1 as any);
+        await assertThrowsAsync(async () => {
+          await defaultConnected.commandDevice({
+            deviceId: d.id,
+            userId: UUID1 as any,
+            command: "turn_off",
+          });
+        }, "command rejected while emergency stopped");
+      }),
+
+      test("caller cannot lower risk on hazardous command", async () => {
+        const d = await defaultConnected.registerDevice({
+          userId: UUID1 as any,
+          type: "lock",
+          platform: "web",
+        });
+        // Registry derives risk as hazardous for lock/unlock regardless of caller.
+        const cmd = await defaultConnected.commandDevice({
+          deviceId: d.id,
+          userId: UUID1 as any,
+          command: "lock",
+        });
+        assert(cmd.risk === "hazardous", "hazardous risk preserved server-side");
+        assert(cmd.requiresConfirmation === true, "confirmation required server-side");
+      }),
+
+      test("caller cannot bypass confirmation on hazardous command", async () => {
+        const d = await defaultConnected.registerDevice({
+          userId: UUID1 as any,
+          type: "lock",
+          platform: "web",
+        });
+        const cmd = await defaultConnected.commandDevice({
+          deviceId: d.id,
+          userId: UUID1 as any,
+          command: "unlock",
+        });
+        assert(cmd.requiresConfirmation === true, "confirmation cannot be bypassed by caller");
+        assert(cmd.hardwareEnforced === true, "hardware enforced on lock type");
       }),
     ],
   });
