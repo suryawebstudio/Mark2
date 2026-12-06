@@ -14,7 +14,8 @@
     "start:api": "tsx apps/api/src/index.ts",
     "dev:web": "vite --config apps/web/vite.config.ts",
     "lint": "eslint 'packages/**/*.ts' 'apps/**/*.ts'",
-    "test": "tsx packages/testing/src/runner.ts"
+    "test": "tsx packages/testing/src/runner.ts",
+    "test:postgres": "bash scripts/test-postgres.sh"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1184.0",

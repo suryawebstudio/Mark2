@@ -58,10 +58,3 @@ CREATE INDEX IF NOT EXISTS idx_tasks_user_id ON tasks(user_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_account_id ON tasks(account_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state);
 CREATE INDEX IF NOT EXISTS idx_tasks_conversation_id ON tasks(conversation_id);
-
--- ======================================================================
--- Record migration
--- ======================================================================
-INSERT INTO schema_migrations (version, name)
-VALUES (4, 'orchestrator_tables')
-ON CONFLICT (version) DO NOTHING;

@@ -37,6 +37,9 @@ jobs:
       - name: Run test suite
         run: npm test
 
+      - name: Run PostgreSQL integration suite
+        run: npm run test:postgres
+
       - name: Dependency audit (production)
         run: npm audit --omit=dev
 

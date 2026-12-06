@@ -51,7 +51,7 @@ export class AuditLogger {
   private async dbLog(event: AuditEvent): Promise<void> {
     if (!this.database) return;
     await this.database.query(
-      `INSERT INTO audit_events (id, actor, account_id, resource, action, when, policy, tool, result)
+      `INSERT INTO audit_events (id, actor, account_id, resource, action, "when", policy, tool, result)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
       [
         event.id,
@@ -75,7 +75,7 @@ export class AuditLogger {
     action?: string;
   }): Promise<AuditEvent[]> {
     if (!this.database) return [];
-    let sql = `SELECT id, actor, account_id AS "accountId", resource, action, when, policy, tool, result
+    let sql = `SELECT id, actor, account_id AS "accountId", resource, action, "when", policy, tool, result
                FROM audit_events`;
     const params: unknown[] = [];
     const conditions: string[] = [];
@@ -100,7 +100,7 @@ export class AuditLogger {
     if (conditions.length > 0) {
       sql += ` WHERE ${conditions.join(" AND ")}`;
     }
-    sql += ` ORDER BY when DESC`;
+    sql += ` ORDER BY "when" DESC`;
 
     const rows = await this.database.query<AuditEvent & {
       account_id?: string;
@@ -122,7 +122,7 @@ export class AuditLogger {
   private async dbGet(id: string): Promise<AuditEvent | undefined> {
     if (!this.database) return undefined;
     const rows = await this.database.query<AuditEvent & { account_id?: string }>(
-      `SELECT id, actor, account_id AS "accountId", resource, action, when, policy, tool, result
+      `SELECT id, actor, account_id AS "accountId", resource, action, "when", policy, tool, result
        FROM audit_events WHERE id = $1`,
       [id],
     );

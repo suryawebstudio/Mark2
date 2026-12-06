@@ -28,11 +28,3 @@ VALUES ('00000000-0000-0000-0000-000000000000', FALSE, NULL, NULL, NULL, NOW())
 ON CONFLICT (id) DO NOTHING;
 
 CREATE INDEX IF NOT EXISTS idx_emergency_stop_state_active ON emergency_stop_state(active);
-
--- ======================================================================
--- Record migration
--- ======================================================================
-
-INSERT INTO schema_migrations (version, name)
-VALUES (9, 'emergency_stop_state')
-ON CONFLICT (version) DO NOTHING;

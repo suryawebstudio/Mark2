@@ -26,8 +26,3 @@ CREATE INDEX IF NOT EXISTS idx_side_effects_idempotency_key ON side_effects(idem
 CREATE INDEX IF NOT EXISTS idx_side_effects_payload_hash ON side_effects(payload_hash);
 CREATE INDEX IF NOT EXISTS idx_side_effects_status ON side_effects(status);
 CREATE INDEX IF NOT EXISTS idx_side_effects_created_at ON side_effects(created_at);
-
--- Record migration
-INSERT INTO schema_migrations (version, name)
-VALUES (11, 'side_effects')
-ON CONFLICT (version) DO NOTHING;

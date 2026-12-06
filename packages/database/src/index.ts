@@ -121,7 +121,7 @@ export class Database {
     const rows = await this.query<{ version: number }>(
       "SELECT version FROM schema_migrations ORDER BY version",
     );
-    return new Set(rows.map((r) => r.version));
+    return new Set(rows.map((r) => Number(r.version)));
   }
 
   /** Load migration files from a directory. Files named `NNNN_name.sql`. */
@@ -202,7 +202,7 @@ export class Database {
     const rows = await this.query<{ version: number }>(
       "SELECT MAX(version) AS version FROM schema_migrations",
     );
-    return rows[0]?.version ?? 0;
+    return Number(rows[0]?.version ?? 0);
   }
 }
 

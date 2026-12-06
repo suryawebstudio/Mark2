@@ -1,0 +1,16 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: mark2-postgres-integration
+    environment:
+      POSTGRES_DB: mark2_test
+      POSTGRES_USER: mark2
+      POSTGRES_PASSWORD: mark2_test_password
+    network_mode: host
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mark2 -d mark2_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    tmpfs:
+      - /var/lib/postgresql/data

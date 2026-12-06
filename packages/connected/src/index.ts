@@ -106,7 +106,7 @@ export class ConnectedEnvironmentsService {
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
       [
         command.id, command.deviceId, command.userId, command.accountId ?? null,
-        command.command, JSON.stringify(command.parameters), command.risk,
+        command.command, JSON.stringify(command.parameters ?? {}), command.risk,
         command.requiresConfirmation, command.executedAt,
         command.result ? JSON.stringify(command.result) : null,
         command.hardwareEnforced,
@@ -174,6 +174,25 @@ export class ConnectedEnvironmentsService {
     }));
   }
 
+  private async dbGetDevice(id: string): Promise<SmartDevice | undefined> {
+    if (!this.database) return undefined;
+    const rows = await this.database.query<SmartDevice>(
+      `SELECT id, user_id AS "userId", account_id AS "accountId", type, platform,
+              state, online, hardware_locked AS "hardwareLocked",
+              emergency_stop AS "emergencyStop", visible_state AS "visibleState",
+              last_updated AS "lastUpdated", lock_causes AS "lockCauses"
+       FROM connected_devices WHERE id = $1`,
+      [id],
+    );
+    if (rows.length === 0) return undefined;
+    const r = rows[0];
+    return {
+      ...r,
+      state: typeof r.state === "string" ? JSON.parse(r.state) : r.state,
+      lockCauses: typeof r.lockCauses === "string" ? JSON.parse(r.lockCauses) : (r.lockCauses ?? {}),
+    };
+  }
+
   // ------------------------------------------------------------------
   // Register a device. Tenant isolation via accountId.
   // ------------------------------------------------------------------
@@ -209,8 +228,7 @@ export class ConnectedEnvironmentsService {
 
   async getDeviceAsync(id: string): Promise<SmartDevice | undefined> {
     if (this.useDb) {
-      const all = await this.dbListDevices("");
-      return all.find((d) => d.id === id);
+      return this.dbGetDevice(id);
     }
     return this.getDevice(id);
   }

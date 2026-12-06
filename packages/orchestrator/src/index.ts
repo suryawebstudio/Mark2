@@ -217,8 +217,8 @@ export class Orchestrator {
     if (!this.database) return null;
     type TaskRow = {
       id: string; userId: string; accountId?: string; deviceId: string;
-      conversationId?: string; goal: string; state: string; plan?: string;
-      currentStepIndex?: number; pendingConfirmation?: string; error?: string;
+      conversationId?: string; goal: string; state: string; plan?: unknown;
+      currentStepIndex?: number; pendingConfirmation?: unknown; error?: string;
       createdAt: string; updatedAt: string;
     };
     const rows = await this.database.query<TaskRow>(
@@ -240,9 +240,9 @@ export class Orchestrator {
       conversationId: r.conversationId as ConversationId | undefined,
       goal: r.goal,
       state: r.state as TaskState,
-      plan: r.plan ? JSON.parse(r.plan) : undefined,
+      plan: typeof r.plan === "string" ? JSON.parse(r.plan) : r.plan,
       currentStepIndex: r.currentStepIndex,
-      pendingConfirmation: r.pendingConfirmation ? JSON.parse(r.pendingConfirmation) : undefined,
+      pendingConfirmation: typeof r.pendingConfirmation === "string" ? JSON.parse(r.pendingConfirmation) : r.pendingConfirmation,
       error: r.error,
       createdAt: r.createdAt,
       updatedAt: r.updatedAt,
@@ -253,8 +253,8 @@ export class Orchestrator {
     if (!this.database) return [];
     type TaskRow = {
       id: string; userId: string; accountId?: string; deviceId: string;
-      conversationId?: string; goal: string; state: string; plan?: string;
-      currentStepIndex?: number; pendingConfirmation?: string; error?: string;
+      conversationId?: string; goal: string; state: string; plan?: unknown;
+      currentStepIndex?: number; pendingConfirmation?: unknown; error?: string;
       createdAt: string; updatedAt: string;
     };
     let sql = `SELECT id, user_id AS "userId", account_id AS "accountId", device_id AS "deviceId",
@@ -284,9 +284,9 @@ export class Orchestrator {
       conversationId: r.conversationId as ConversationId | undefined,
       goal: r.goal,
       state: r.state as TaskState,
-      plan: r.plan ? JSON.parse(r.plan) : undefined,
+      plan: typeof r.plan === "string" ? JSON.parse(r.plan) : r.plan,
       currentStepIndex: r.currentStepIndex,
-      pendingConfirmation: r.pendingConfirmation ? JSON.parse(r.pendingConfirmation) : undefined,
+      pendingConfirmation: typeof r.pendingConfirmation === "string" ? JSON.parse(r.pendingConfirmation) : r.pendingConfirmation,
       error: r.error,
       createdAt: r.createdAt,
       updatedAt: r.updatedAt,

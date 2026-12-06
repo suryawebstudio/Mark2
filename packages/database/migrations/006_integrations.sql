@@ -18,10 +18,3 @@ CREATE TABLE IF NOT EXISTS integration_connections (
 CREATE INDEX IF NOT EXISTS idx_integration_connections_user_id ON integration_connections(user_id);
 CREATE INDEX IF NOT EXISTS idx_integration_connections_account_id ON integration_connections(account_id);
 CREATE INDEX IF NOT EXISTS idx_integration_connections_provider ON integration_connections(provider);
-
--- ======================================================================
--- Record migration
--- ======================================================================
-INSERT INTO schema_migrations (version, name)
-VALUES (6, 'integrations')
-ON CONFLICT (version) DO NOTHING;
