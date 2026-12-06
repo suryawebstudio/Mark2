@@ -12,6 +12,7 @@ This document covers production deployment, configuration, backup, and operation
 |----------|----------|---------|-------------|
 | `NODE_ENV` | No | `development` | `production` enables secure defaults |
 | `PORT` | No | `4000` | API server port |
+| `MARK_CORS_ORIGINS` | Production | — | Comma-separated HTTPS browser origins; wildcards are rejected |
 | `DATABASE_URL` | No | (in-memory) | PostgreSQL connection string |
 | `REDIS_URL` | No | (in-memory) | Redis connection string |
 | `SESSION_SECRET` | Yes | — | Secret for signing session tokens |
@@ -30,6 +31,9 @@ This document covers production deployment, configuration, backup, and operation
 
 When `NODE_ENV=production`:
 
+- Startup fails fast unless `MARK_CORS_ORIGINS` contains one or more HTTPS origins.
+- Startup fails fast unless `SESSION_SECRET` and `CSRF_SECRET` are at least 32 characters.
+- Startup fails fast when a non-`mock` model provider has no API key.
 - All cookies are `Secure`, `HttpOnly`, `SameSite=Strict`
 - CSRF tokens are required on all state-changing requests
 - Session tokens have shorter TTL
@@ -134,6 +138,11 @@ When active:
 ## Monitoring & Observability
 
 ### Health Checks
+
+Unauthenticated process probes:
+
+- `GET /health/live` — process is running.
+- `GET /health/ready` — configuration has loaded and the API accepts traffic.
 
 `GET /v1/observability/health` — service health status
 

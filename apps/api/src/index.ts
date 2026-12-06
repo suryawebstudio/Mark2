@@ -27,6 +27,7 @@ import { defaultObservability } from "../../../packages/observability/src/index.
 import { defaultEmergencyStop } from "../../../packages/orchestrator/src/index.ts";
 import { defaultIdempotency } from "../../../packages/cache/src/index.ts";
 import type { Session } from "../../../packages/auth/src/index.ts";
+import { runtimeConfig } from "./config.ts";
 
 // ---------------------------------------------------------------------------
 // AuthContext type — identity is derived solely from the verified session.
@@ -55,7 +56,7 @@ declare global {
 const COOKIE_OPTIONS = {
   httpOnly: true,
   sameSite: "lax" as const,
-  secure: process.env.NODE_ENV === "production",
+  secure: runtimeConfig.nodeEnv === "production",
   path: "/",
 } as const;
 
@@ -370,8 +371,7 @@ function parseQuery<T>(req: express.Request, schema: z.ZodSchema<T>): T | null {
 // CORS allowlist — loaded from validated configuration.
 // No wildcard origin with credentials. Production origin required.
 function getCorsOrigin(): string[] {
-  const allowlist = process.env.MARK_CORS_ORIGINS ?? "";
-  return allowlist.split(",").map((o) => o.trim()).filter((o) => o.length > 0);
+  return runtimeConfig.corsOrigins;
 }
 
 const corsOptions = {
@@ -706,6 +706,15 @@ export function createApp() {
   const app = express();
   app.use(cors(corsOptions));
   app.use(express.json());
+
+  // Unauthenticated probes are intentionally separate from authenticated
+  // observability routes so load balancers can check the process safely.
+  app.get("/health/live", (_req, res) => {
+    res.status(200).json({ status: "ok", service: "mark-api" });
+  });
+  app.get("/health/ready", (_req, res) => {
+    res.status(200).json({ status: "ready", service: "mark-api", environment: runtimeConfig.nodeEnv });
+  });
 
   // ---------------------------------------------------------------------------
   // Auth: registration
@@ -2017,7 +2026,7 @@ export function createApp() {
 
 if (process.argv[1]?.includes("apps/api/src/index.ts") || process.argv[1]?.endsWith("index.ts")) {
   const app = createApp();
-  const port = Number(process.env.PORT) || 4000;
+  const port = runtimeConfig.port;
   app.listen(port, () => {
     console.log(`MARK API listening on http://localhost:${port}`);
   });

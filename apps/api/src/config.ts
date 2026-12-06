@@ -1,0 +1,79 @@
+import { z } from "zod";
+
+const EnvironmentSchema = z.enum(["development", "test", "staging", "production"]);
+
+const RuntimeConfigSchema = z.object({
+  nodeEnv: EnvironmentSchema,
+  port: z.number().int().min(1).max(65_535),
+  corsOrigins: z.array(z.string().url()).default([]),
+  sessionSecret: z.string().optional(),
+  csrfSecret: z.string().optional(),
+  modelGatewayProvider: z.string().default("mock"),
+  modelGatewayApiKey: z.string().optional(),
+});
+
+export type RuntimeConfig = z.infer<typeof RuntimeConfigSchema>;
+
+function splitOrigins(value: string | undefined): string[] {
+  return (value ?? "")
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+}
+
+function readConfig(env: NodeJS.ProcessEnv): RuntimeConfig {
+  const nodeEnv = EnvironmentSchema.parse(env.NODE_ENV ?? "development");
+  const port = Number(env.PORT ?? 4000);
+  const corsOrigins = splitOrigins(env.MARK_CORS_ORIGINS);
+  const sessionSecret = env.SESSION_SECRET?.trim() || undefined;
+  const csrfSecret = env.CSRF_SECRET?.trim() || undefined;
+  const modelGatewayProvider = env.MODEL_GATEWAY_PROVIDER?.trim() || "mock";
+  const modelGatewayApiKey = env.MODEL_GATEWAY_API_KEY?.trim() || undefined;
+
+  const config = RuntimeConfigSchema.parse({
+    nodeEnv,
+    port,
+    corsOrigins,
+    sessionSecret,
+    csrfSecret,
+    modelGatewayProvider,
+    modelGatewayApiKey,
+  });
+
+  const errors: string[] = [];
+  if (config.nodeEnv === "production") {
+    if (config.corsOrigins.length === 0) {
+      errors.push("MARK_CORS_ORIGINS must contain at least one HTTPS origin in production");
+    }
+    if (config.corsOrigins.some((origin) => !origin.startsWith("https://"))) {
+      errors.push("MARK_CORS_ORIGINS must use HTTPS origins in production");
+    }
+    if (!config.sessionSecret || config.sessionSecret.length < 32) {
+      errors.push("SESSION_SECRET must be at least 32 characters in production");
+    }
+    if (!config.csrfSecret || config.csrfSecret.length < 32) {
+      errors.push("CSRF_SECRET must be at least 32 characters in production");
+    }
+  }
+  if (config.modelGatewayProvider !== "mock" && !config.modelGatewayApiKey) {
+    errors.push("MODEL_GATEWAY_API_KEY is required when MODEL_GATEWAY_PROVIDER is not mock");
+  }
+  if (config.corsOrigins.includes("*")) {
+    errors.push("MARK_CORS_ORIGINS must not contain a wildcard origin when credentials are enabled");
+  }
+
+  if (errors.length > 0) {
+    throw new Error(`Invalid MARK runtime configuration:\n- ${errors.join("\n- ")}`);
+  }
+  return config;
+}
+
+export const runtimeConfig = readConfig(process.env);
+
+export function getRuntimeConfig(): RuntimeConfig {
+  return runtimeConfig;
+}
+
+export function readRuntimeConfig(env: NodeJS.ProcessEnv = process.env): RuntimeConfig {
+  return readConfig(env);
+}
