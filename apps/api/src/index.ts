@@ -458,8 +458,7 @@ function getAccessToken(req: express.Request): string | undefined {
 function getCsrfToken(req: express.Request): string | undefined {
   const header = req.headers["x-csrf-token"];
   if (header) return Array.isArray(header) ? header[0] : header;
-  const cookies = parseCookies(req);
-  return cookies[CSRF_TOKEN_COOKIE] || undefined;
+  return undefined;
 }
 
 function setCookie(res: express.Response, name: string, value: string, maxAgeSeconds?: number) {

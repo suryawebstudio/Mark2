@@ -181,6 +181,7 @@ async function runAuthSuite(): Promise<TestSuiteResult> {
         assert((await defaultAuth.validateSession(refreshed!.accessToken)) !== null, "new session valid");
         // Old refresh token is rotated and no longer valid
         assert(await defaultAuth.refresh(result.refreshToken) === null, "rotated refresh token invalid");
+        assert((await defaultAuth.validateSession(refreshed!.accessToken)) === null, "refresh-token replay revokes replacement session");
       }),
 
       test("logout-all invalidates all sessions for user", async () => {

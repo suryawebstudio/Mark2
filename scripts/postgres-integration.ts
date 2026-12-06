@@ -50,6 +50,13 @@ async function main(): Promise<void> {
     "SELECT id FROM devices WHERE user_id = $1 ORDER BY created_at ASC LIMIT 1",
     [accountA.user.id],
   ))[0].id;
+  test("PostgreSQL logout-all reports revoked session count", await auth.revokeAllSessions(accountA.user.id) === 1);
+  test("PostgreSQL refresh-token revocation reports affected rows", await auth.revokeAllRefreshTokens(accountA.user.id) === 1);
+
+  const rotatedAccountB = await auth.refresh(accountB.refreshToken);
+  test("PostgreSQL refresh token rotates once", rotatedAccountB !== null);
+  test("PostgreSQL refresh-token replay is rejected", await auth.refresh(accountB.refreshToken) === null);
+  test("PostgreSQL refresh-token replay revokes replacement session", await auth.validateSession(rotatedAccountB!.accessToken) === null);
 
   const audit = new AuditLogger({ database: db });
   const auditEvent = await audit.log({

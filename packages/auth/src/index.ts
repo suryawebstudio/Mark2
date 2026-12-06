@@ -300,20 +300,20 @@ export class AuthService {
 
   private async dbRevokeSession(accessToken: string): Promise<boolean> {
     if (!this.database) return false;
-    const result = await this.database.query<{ rowcount: number }>(
-      `DELETE FROM sessions WHERE id = $1`,
+    const result = await this.database.query<{ id: string }>(
+      `DELETE FROM sessions WHERE id = $1 RETURNING id`,
       [accessToken],
     );
-    return Number(result[0]?.rowcount ?? 0) > 0;
+    return result.length > 0;
   }
 
   private async dbRevokeAllSessions(userId: UserId): Promise<number> {
     if (!this.database) return 0;
-    const result = await this.database.query<{ rowcount: number }>(
-      `DELETE FROM sessions WHERE user_id = $1`,
+    const result = await this.database.query<{ id: string }>(
+      `DELETE FROM sessions WHERE user_id = $1 RETURNING id`,
       [userId],
     );
-    return Number(result[0]?.rowcount ?? 0);
+    return result.length;
   }
 
   private rowToSession(row: any): Session {
@@ -364,20 +364,24 @@ export class AuthService {
 
   private async dbRevokeRefreshToken(tokenHash: string): Promise<boolean> {
     if (!this.database) return false;
-    await this.database.query(
-      `UPDATE refresh_tokens SET revoked_at = $1 WHERE token_hash = $2 AND revoked_at IS NULL`,
+    const result = await this.database.query<{ id: string }>(
+      `UPDATE refresh_tokens SET revoked_at = $1
+       WHERE token_hash = $2 AND revoked_at IS NULL
+       RETURNING id`,
       [nowIso(), tokenHash],
     );
-    return true;
+    return result.length > 0;
   }
 
   private async dbRevokeAllRefreshTokens(userId: UserId): Promise<number> {
     if (!this.database) return 0;
-    const result = await this.database.query<{ rowcount: number }>(
-      `UPDATE refresh_tokens SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL`,
+    const result = await this.database.query<{ id: string }>(
+      `UPDATE refresh_tokens SET revoked_at = $1
+       WHERE user_id = $2 AND revoked_at IS NULL
+       RETURNING id`,
       [nowIso(), userId],
     );
-    return Number(result[0]?.rowcount ?? 0);
+    return result.length;
   }
 
   private async dbRevokeDeviceRefreshTokens(userId: UserId, deviceId: DeviceId): Promise<void> {
@@ -1013,7 +1017,14 @@ export class AuthService {
       record = this.refreshTokens.get(tokenHash) ?? null;
     }
     if (!record) return null;
-    if (record.revokedAt !== null) return null;
+    if (record.revokedAt !== null) {
+      // A replayed rotated token is treated as token theft. Invalidate the
+      // entire user's session and refresh-token set instead of allowing an
+      // attacker to continue using another token from the same account.
+      await this.revokeAllSessions(record.userId);
+      await this.revokeAllRefreshTokens(record.userId);
+      return null;
+    }
     if (new Date(record.expiresAt) < new Date()) {
       if (this.useDb) {
         await this.dbRevokeRefreshToken(tokenHash);
@@ -1041,7 +1052,12 @@ export class AuthService {
 
     // Rotate: revoke old, issue new.
     if (this.useDb) {
-      await this.dbRevokeRefreshToken(tokenHash);
+      const rotated = await this.dbRevokeRefreshToken(tokenHash);
+      if (!rotated) {
+        await this.revokeAllSessions(record.userId);
+        await this.revokeAllRefreshTokens(record.userId);
+        return null;
+      }
     } else {
       record.revokedAt = nowIso();
       record.replacedBy = randomUUID();
