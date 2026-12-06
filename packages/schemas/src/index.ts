@@ -222,7 +222,7 @@ export const AuditEventSchema = z.object({
   accountId: AccountIdSchema.optional(),
   resource: z.string(),
   action: z.string(),
-  when: z.string().datetime(),
+  occurred_at: z.string().datetime(),
   policy: z.string().optional(),
   tool: z.string().optional(),
   result: z.unknown().optional(),

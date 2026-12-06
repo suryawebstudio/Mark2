@@ -87,3 +87,5 @@ CREATE TABLE IF NOT EXISTS approval_decisions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_approval_decisions_action_id ON approval_decisions(action_id);
+
+-- ======================================================================

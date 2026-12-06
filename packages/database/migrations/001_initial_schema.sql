@@ -116,7 +116,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
   account_id UUID REFERENCES accounts(id),
   resource TEXT NOT NULL,
   action TEXT NOT NULL,
-  "when" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   policy TEXT,
   tool TEXT,
   result JSONB
@@ -124,7 +124,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
 
 CREATE INDEX IF NOT EXISTS idx_audit_events_account_id ON audit_events(account_id);
 CREATE INDEX IF NOT EXISTS idx_audit_events_actor ON audit_events(actor);
-CREATE INDEX IF NOT EXISTS idx_audit_events_when ON audit_events("when");
+CREATE INDEX IF NOT EXISTS idx_audit_events_occurred_at ON audit_events(occurred_at);
 CREATE INDEX IF NOT EXISTS idx_audit_events_resource ON audit_events(resource);
 
 -- ======================================================================

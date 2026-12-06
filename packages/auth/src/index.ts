@@ -227,7 +227,7 @@ export class AuthService {
 
   private async dbCreateUser(user: User): Promise<void> {
     if (!this.database) return;
-    // The account is the parent row referenced by users.account_id.
+    // Ensure the account exists first (users FK references accounts).
     await this.database.query(
       `INSERT INTO accounts (id, type) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`,
       [user.accountId, user.accountType],

@@ -14,3 +14,5 @@ CREATE TABLE IF NOT EXISTS side_effect_locks (
 
 CREATE INDEX IF NOT EXISTS idx_side_effect_locks_lock_key ON side_effect_locks(lock_key);
 CREATE INDEX IF NOT EXISTS idx_side_effect_locks_expires_at ON side_effect_locks(expires_at);
+
+-- ======================================================================

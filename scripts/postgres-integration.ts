@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { Database } from "../packages/database/src/index.ts";
 import { AuthService } from "../packages/auth/src/index.ts";
+import { AuditLogger } from "../packages/audit/src/index.ts";
 import { ApprovalManager } from "../packages/approvals/src/index.ts";
 import { ConnectedEnvironmentsService } from "../packages/connected/src/index.ts";
 import { Orchestrator } from "../packages/orchestrator/src/index.ts";
@@ -49,6 +50,25 @@ async function main(): Promise<void> {
     "SELECT id FROM devices WHERE user_id = $1 ORDER BY created_at ASC LIMIT 1",
     [accountA.user.id],
   ))[0].id;
+
+  const audit = new AuditLogger({ database: db });
+  const auditEvent = await audit.log({
+    actor: accountA.user.id,
+    accountId: accountA.user.accountId,
+    resource: "integration-test",
+    action: "persist",
+    result: { password: "must-redact" },
+  });
+  const persistedAuditEvent = await audit.getAsync(auditEvent.id);
+  test(
+    "audit event persists with occurred_at timestamp",
+    persistedAuditEvent?.occurred_at !== undefined
+      && new Date(persistedAuditEvent.occurred_at).toISOString() === new Date(auditEvent.occurred_at).toISOString(),
+  );
+  test(
+    "audit result is redacted before PostgreSQL persistence",
+    (persistedAuditEvent?.result as { password?: string } | undefined)?.password === "[REDACTED]",
+  );
 
   const approvals = new ApprovalManager({ database: db });
   const approvalId = crypto.randomUUID();

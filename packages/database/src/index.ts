@@ -118,7 +118,7 @@ export class Database {
   /** Get the set of already-applied migration versions. */
   private async appliedVersions(): Promise<Set<number>> {
     await this.ensureMigrationsTable();
-    const rows = await this.query<{ version: number }>(
+    const rows = await this.query<{ version: unknown }>(
       "SELECT version FROM schema_migrations ORDER BY version",
     );
     return new Set(rows.map((r) => Number(r.version)));
@@ -199,10 +199,10 @@ export class Database {
   /** Current schema version (highest applied migration version, or 0). */
   async version(): Promise<number> {
     await this.ensureMigrationsTable();
-    const rows = await this.query<{ version: number }>(
+    const rows = await this.query<{ version: unknown }>(
       "SELECT MAX(version) AS version FROM schema_migrations",
     );
-    return Number(rows[0]?.version ?? 0);
+    return rows[0]?.version !== undefined ? Number(rows[0].version) : 0;
   }
 }
 

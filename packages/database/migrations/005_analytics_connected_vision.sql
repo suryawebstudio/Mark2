@@ -170,3 +170,5 @@ CREATE TABLE IF NOT EXISTS vision_sensor_readings (
 
 CREATE INDEX IF NOT EXISTS idx_vision_sensor_readings_device_id ON vision_sensor_readings(device_id);
 CREATE INDEX IF NOT EXISTS idx_vision_sensor_readings_account_id ON vision_sensor_readings(account_id);
+
+-- ======================================================================

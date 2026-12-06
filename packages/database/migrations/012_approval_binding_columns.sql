@@ -25,3 +25,5 @@ ALTER TABLE approval_requests
 
 CREATE INDEX IF NOT EXISTS idx_approval_requests_tool_id ON approval_requests(tool_id);
 CREATE INDEX IF NOT EXISTS idx_approval_requests_consumed_at ON approval_requests(consumed_at);
+
+-- ======================================================================
