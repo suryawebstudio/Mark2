@@ -15,7 +15,8 @@
     "dev:web": "vite --config apps/web/vite.config.ts",
     "lint": "eslint 'packages/**/*.ts' 'apps/**/*.ts'",
     "test": "tsx packages/testing/src/runner.ts",
-    "test:postgres": "bash scripts/test-postgres.sh"
+    "test:postgres": "bash scripts/test-postgres.sh",
+    "test:postgres:backup-restore": "bash scripts/test-postgres-backup-restore.sh"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1184.0",

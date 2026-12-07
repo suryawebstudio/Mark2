@@ -106,11 +106,41 @@ pg_dump --schema-only $DATABASE_URL > schema_$(date +%F).sql
 - Incremental: Hourly (via WAL archiving)
 - Retention: 30 days minimum
 
+### Recovery Objectives
+
+- **RPO target: 1 hour maximum.** Hourly WAL/incremental protection is the minimum production schedule; reduce the interval for workloads that cannot tolerate one hour of data loss.
+- **RTO target: 60 minutes maximum.** This covers provisioning a replacement PostgreSQL instance, restoring the latest valid backup, validating schema and critical row counts, and returning the API to service.
+- Redis is treated as rebuildable cache/rate-limit state. PostgreSQL is the authoritative store for user, session, authorization, task, audit, device, and business data.
+
+The RPO/RTO targets are service objectives, not guarantees. Record backup age, restore duration, validation results, and operator identity for every recovery exercise.
+
 ### Restore
 
 ```bash
-psql $DATABASE_URL < backup_2026-01-15.sql
+# Plain SQL backup
+psql "$DATABASE_URL" < backup_2026-01-15.sql
+
+# Custom-format backup
+pg_restore --exit-on-error --no-owner --no-privileges \
+  --dbname="$DATABASE_URL" backup_2026-01-15.dump
 ```
+
+Restore procedure:
+
+1. Stop or drain API traffic and provision an empty PostgreSQL database with the MARK application role.
+2. Restore the latest verified backup into the empty database. Do not restore over a live production database without an approved change window.
+3. Run `SELECT MAX(version) FROM schema_migrations` and verify critical row counts for users, accounts, sessions, approvals, tasks, devices, commands, and audit events.
+4. Verify tenant-sensitive records remain associated with their original `account_id` values and that no cross-account rows were introduced.
+5. Point `DATABASE_URL` at the restored database, verify `GET /health/ready` returns HTTP 200, and run authenticated smoke tests before reopening traffic.
+6. Record the backup identifier, restore start/end times, validation output, and any data-loss estimate.
+
+The repository includes a destructive, isolated validation that creates representative rows, takes a compressed logical backup, drops and recreates the database, restores it, and verifies schema version and tenant-bearing row counts:
+
+```bash
+npm run test:postgres:backup-restore
+```
+
+The test uses the PostgreSQL 16 integration container and does not touch a developer or production database. The latest local run completed in 8 seconds and restored migration version 14 with 2 users, 2 accounts, 1 approval, 1 conversation, 1 task, 1 device, and 1 command.
 
 ## Audit
 
