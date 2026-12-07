@@ -1,0 +1,13 @@
+node_modules
+.git
+.github
+.env
+.env.*
+!.env.example
+artifacts
+coverage
+dist
+build
+*.log
+*.sql
+!packages/database/migrations/*.sql

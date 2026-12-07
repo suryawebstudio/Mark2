@@ -246,7 +246,21 @@ npm run build
 
 ### Docker (recommended)
 
-Use multi-stage builds. Do not include `node_modules` in the final image. Run as non-root user.
+The repository includes a production `Dockerfile` that:
+
+- Installs from `package-lock.json` with production dependencies only.
+- Patches the Debian base packages during image construction.
+- Removes the npm CLI from the runtime layer.
+- Runs the API as the non-root `node` user.
+- Exposes only port 4000 and starts the API directly through the pinned runtime dependency.
+
+Build and validate the release image with:
+
+```bash
+npm run security:release
+```
+
+The release gate runs `npm audit --omit=dev`, scans repository history with Gitleaks, generates application and image CycloneDX SBOMs, builds the image, and fails on unfixed HIGH or CRITICAL Trivy findings. SBOM files are written to `artifacts/release-security/` locally and uploaded as CI artifacts by `.github/workflows/release-security.yml`; they are not committed to the repository.
 
 ### Rollback
 
@@ -273,3 +287,8 @@ Before production deployment:
 - [ ] Emergency stop procedure is documented and tested
 - [ ] Audit log retention policy is defined
 - [ ] Rate limits are tuned for expected traffic
+- [ ] `npm run security:release` passes for the exact release commit
+- [ ] Repository secret scan reports no leaks
+- [ ] Application and container SBOMs are archived with the release
+- [ ] Container image scan reports zero unfixed HIGH/CRITICAL vulnerabilities
+- [ ] Release image runs as a non-root user and contains production dependencies only

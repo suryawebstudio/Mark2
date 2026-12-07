@@ -16,7 +16,8 @@
     "lint": "eslint 'packages/**/*.ts' 'apps/**/*.ts'",
     "test": "tsx packages/testing/src/runner.ts",
     "test:postgres": "bash scripts/test-postgres.sh",
-    "test:postgres:backup-restore": "bash scripts/test-postgres-backup-restore.sh"
+    "test:postgres:backup-restore": "bash scripts/test-postgres-backup-restore.sh",
+    "security:release": "bash scripts/security-release-check.sh"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1184.0",
@@ -30,6 +31,7 @@
     "pg": "^8.23.1",
     "react": "^18.3.0",
     "react-dom": "^18.3.0",
+    "tsx": "^4.23.15",
     "uuid": "^11.1.1",
     "ws": "^8.18.0",
     "zod": "^4.6.7"
@@ -46,7 +48,6 @@
     "@typescript-eslint/parser": "^8.74.0",
     "@vitejs/plugin-react": "^6.3.1",
     "eslint": "^10.16.0",
-    "tsx": "^4.16.0",
     "typescript": "^5.9.3",
     "vite": "^8.4.1"
   }
