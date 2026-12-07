@@ -12,6 +12,7 @@ import { join } from "path";
 // ---------------------------------------------------------------------------
 
 export interface DatabaseOptions {
+  connectionString?: string;
   host?: string;
   port?: number;
   user?: string;
@@ -35,15 +36,22 @@ export class Database {
   private readonly database: string;
 
   constructor(options: DatabaseOptions = {}) {
-    this.pool = new Pool({
+    const connectionString = options.connectionString ?? process.env.DATABASE_URL;
+    const poolOptions = {
+      max: options.max ?? 10,
+      idleTimeoutMillis: options.idleTimeoutMillis ?? 30000,
+      connectionTimeoutMillis: options.connectionTimeoutMillis ?? 5000,
+    };
+    this.pool = new Pool(connectionString ? {
+      connectionString,
+      ...poolOptions,
+    } : {
       host: options.host ?? process.env.MARK_PG_HOST ?? "localhost",
       port: options.port ?? Number(process.env.MARK_PG_PORT) ?? 5432,
       user: options.user ?? process.env.MARK_PG_USER ?? "postgres",
       password: options.password ?? process.env.MARK_PG_PASSWORD ?? "postgres",
       database: options.database ?? process.env.MARK_PG_DATABASE ?? "mark2",
-      max: options.max ?? 10,
-      idleTimeoutMillis: options.idleTimeoutMillis ?? 30000,
-      connectionTimeoutMillis: options.connectionTimeoutMillis ?? 5000,
+      ...poolOptions,
     });
     this.database = options.database ?? process.env.MARK_PG_DATABASE ?? "mark2";
 
@@ -60,6 +68,16 @@ export class Database {
   /** Get a raw client from the pool (for transactions). Caller must release. */
   async client(): Promise<PoolClient> {
     return this.pool.connect();
+  }
+
+  /** Verify that PostgreSQL accepts a connection and can answer a trivial query. */
+  async ping(): Promise<boolean> {
+    try {
+      await this.query("SELECT 1");
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Run a parameterized query. Returns QueryResult rows. */

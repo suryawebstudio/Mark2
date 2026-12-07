@@ -13,8 +13,8 @@ This document covers production deployment, configuration, backup, and operation
 | `NODE_ENV` | No | `development` | `production` enables secure defaults |
 | `PORT` | No | `4000` | API server port |
 | `MARK_CORS_ORIGINS` | Production | — | Comma-separated HTTPS browser origins; wildcards are rejected |
-| `DATABASE_URL` | No | (in-memory) | PostgreSQL connection string |
-| `REDIS_URL` | No | (in-memory) | Redis connection string |
+| `DATABASE_URL` | Production | — | PostgreSQL connection string; production startup fails without it |
+| `REDIS_URL` | Production | — | Redis connection string; production startup fails without it |
 | `SESSION_SECRET` | Yes | — | Secret for signing session tokens |
 | `CSRF_SECRET` | Yes | — | Secret for CSRF token signing |
 | `BCRYPT_ROUNDS` | No | `12` | Password hashing cost factor |
@@ -33,6 +33,10 @@ When `NODE_ENV=production`:
 
 - Startup fails fast unless `MARK_CORS_ORIGINS` contains one or more HTTPS origins.
 - Startup fails fast unless `SESSION_SECRET` and `CSRF_SECRET` are at least 32 characters.
+- Startup fails fast unless `DATABASE_URL` and `REDIS_URL` are configured. Production never silently falls back to in-memory persistence, sessions, or rate limits.
+- Pending PostgreSQL migrations are applied before the HTTP listener accepts traffic. A failed migration prevents startup.
+- `/health/live` reports process liveness only. `/health/ready` verifies PostgreSQL and Redis and returns HTTP 503 until both are reachable.
+- SIGTERM and SIGINT stop accepting new HTTP connections, drain existing connections, and close Redis/PostgreSQL pools.
 - Startup fails fast when a non-`mock` model provider has no API key.
 - All cookies are `Secure`, `HttpOnly`, `SameSite=Strict`
 - CSRF tokens are required on all state-changing requests
@@ -65,11 +69,16 @@ Migrations are in `packages/database/migrations/` and must be applied in order:
 009_emergency_stop_state.sql
 010_model_gateway.sql
 011_side_effects.sql
+012_approval_binding_columns.sql
+013_routine_schedules.sql
+014_connected_device_lock_causes.sql
 ```
 
 ### Redis
 
-Redis is used for distributed caching and rate limiting when configured. Without Redis, in-memory Maps are used (single-instance only).
+Redis is used for distributed caching and rate limiting when configured. Without Redis, in-memory Maps are used (single-instance only). Production requires Redis.
+
+Use a managed PostgreSQL instance with encrypted connections, automated backups, point-in-time recovery, and a least-privilege application role. Use a managed Redis deployment with authentication, TLS where supported, and high-availability failover. External load balancers should route traffic only to instances returning HTTP 200 from `/health/ready`.
 
 ## Backup
 
@@ -142,7 +151,7 @@ When active:
 Unauthenticated process probes:
 
 - `GET /health/live` — process is running.
-- `GET /health/ready` — configuration has loaded and the API accepts traffic.
+- `GET /health/ready` — PostgreSQL and Redis are reachable and the API accepts traffic; returns HTTP 503 otherwise.
 
 `GET /v1/observability/health` — service health status
 

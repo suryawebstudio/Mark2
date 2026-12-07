@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { UserId, AccountId } from "../../schemas/src/index.ts";
+import { defaultDatabase } from "../../database/src/index.ts";
 import type { Database } from "../../database/src/index.ts";
 import type { AuditLogger } from "../../audit/src/index.ts";
 
@@ -677,7 +678,8 @@ export class ApprovalManager {
   }
 }
 
-export const defaultApprovals = new ApprovalManager();
+const approvalDatabase = process.env.DATABASE_URL || process.env.MARK_PG_HOST ? { database: defaultDatabase } : {};
+export const defaultApprovals = new ApprovalManager(approvalDatabase);
 
 // ---------------------------------------------------------------------------
 // Human handoff / escalation (spec sections 3.8, 17)
@@ -1102,4 +1104,4 @@ export class HandoffManager {
   }
 }
 
-export const defaultHandoff = new HandoffManager();
+export const defaultHandoff = new HandoffManager(approvalDatabase);

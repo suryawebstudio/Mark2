@@ -28,6 +28,7 @@ import {
 import { defaultRegistry } from "../../tools/src/index.ts";
 import { defaultPolicy } from "../../policy/src/index.ts";
 import { defaultAudit } from "../../audit/src/index.ts";
+import { defaultDatabase } from "../../database/src/index.ts";
 import type { Database } from "../../database/src/index.ts";
 import type { AuditLogger } from "../../audit/src/index.ts";
 
@@ -754,7 +755,9 @@ export class Orchestrator {
   }
 }
 
-export const defaultOrchestrator = new Orchestrator();
+export const defaultOrchestrator = new Orchestrator(
+  process.env.DATABASE_URL || process.env.MARK_PG_HOST ? { database: defaultDatabase } : {},
+);
 
 // ---------------------------------------------------------------------------
 // Phase 12: Emergency stop / kill switch cross-package coordination

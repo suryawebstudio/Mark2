@@ -12,7 +12,9 @@ import type {
   AccountId,
   IntegrationId,
 } from "../../schemas/src/index.ts";
+import { defaultDatabase } from "../../database/src/index.ts";
 import type { Database } from "../../database/src/index.ts";
+import { defaultCache } from "../../cache/src/index.ts";
 import type { Cache } from "../../cache/src/index.ts";
 
 const scrypt = promisify(scryptCb);
@@ -1611,4 +1613,10 @@ export class AuthService {
   }
 }
 
-export const defaultAuth = new AuthService();
+const durableStoresConfigured = Boolean(
+  process.env.DATABASE_URL || process.env.MARK_PG_HOST ||
+  process.env.REDIS_URL || process.env.MARK_REDIS_HOST || process.env.MARK_REDIS_PORT,
+);
+export const defaultAuth = new AuthService(
+  durableStoresConfigured ? { database: defaultDatabase, cache: defaultCache } : {},
+);

@@ -8,6 +8,8 @@ const RuntimeConfigSchema = z.object({
   corsOrigins: z.array(z.string().url()).default([]),
   sessionSecret: z.string().optional(),
   csrfSecret: z.string().optional(),
+  databaseUrl: z.string().url().optional(),
+  redisUrl: z.string().url().optional(),
   modelGatewayProvider: z.string().default("mock"),
   modelGatewayApiKey: z.string().optional(),
 });
@@ -27,6 +29,8 @@ function readConfig(env: NodeJS.ProcessEnv): RuntimeConfig {
   const corsOrigins = splitOrigins(env.MARK_CORS_ORIGINS);
   const sessionSecret = env.SESSION_SECRET?.trim() || undefined;
   const csrfSecret = env.CSRF_SECRET?.trim() || undefined;
+  const databaseUrl = env.DATABASE_URL?.trim() || undefined;
+  const redisUrl = env.REDIS_URL?.trim() || undefined;
   const modelGatewayProvider = env.MODEL_GATEWAY_PROVIDER?.trim() || "mock";
   const modelGatewayApiKey = env.MODEL_GATEWAY_API_KEY?.trim() || undefined;
 
@@ -36,6 +40,8 @@ function readConfig(env: NodeJS.ProcessEnv): RuntimeConfig {
     corsOrigins,
     sessionSecret,
     csrfSecret,
+    databaseUrl,
+    redisUrl,
     modelGatewayProvider,
     modelGatewayApiKey,
   });
@@ -53,6 +59,12 @@ function readConfig(env: NodeJS.ProcessEnv): RuntimeConfig {
     }
     if (!config.csrfSecret || config.csrfSecret.length < 32) {
       errors.push("CSRF_SECRET must be at least 32 characters in production");
+    }
+    if (!config.databaseUrl) {
+      errors.push("DATABASE_URL is required in production; the API must not use in-memory persistence");
+    }
+    if (!config.redisUrl) {
+      errors.push("REDIS_URL is required in production; the API must not use in-memory cache/rate limits");
     }
   }
   if (config.modelGatewayProvider !== "mock" && !config.modelGatewayApiKey) {

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { AccountId } from "../../schemas/src/index.ts";
 import { AccountIdSchema } from "../../schemas/src/index.ts";
+import { defaultDatabase } from "../../database/src/index.ts";
 import type { Database } from "../../database/src/index.ts";
 
 // ---------------------------------------------------------------------------
@@ -453,4 +454,6 @@ export class ObservabilityService {
 }
 
 /** Default singleton observability instance. */
-export const defaultObservability = new ObservabilityService();
+export const defaultObservability = new ObservabilityService(
+  process.env.DATABASE_URL || process.env.MARK_PG_HOST ? { database: defaultDatabase } : {},
+);

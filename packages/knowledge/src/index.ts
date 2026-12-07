@@ -3,6 +3,7 @@ import type {
   UserId,
   AccountId,
 } from "../../schemas/src/index.ts";
+import { defaultDatabase } from "../../database/src/index.ts";
 import type { Database } from "../../database/src/index.ts";
 
 // ---------------------------------------------------------------------------
@@ -488,4 +489,6 @@ export class KnowledgeBase {
   }
 }
 
-export const defaultKnowledge = new KnowledgeBase();
+export const defaultKnowledge = new KnowledgeBase(
+  process.env.DATABASE_URL || process.env.MARK_PG_HOST ? { database: defaultDatabase } : {},
+);

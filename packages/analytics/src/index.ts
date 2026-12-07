@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { UserId, AccountId } from "../../schemas/src/index.ts";
+import { defaultDatabase } from "../../database/src/index.ts";
 import type { Database } from "../../database/src/index.ts";
 
 // ---------------------------------------------------------------------------
@@ -512,4 +513,6 @@ export class AnalyticsEngine {
   }
 }
 
-export const defaultAnalytics = new AnalyticsEngine();
+export const defaultAnalytics = new AnalyticsEngine(
+  process.env.DATABASE_URL || process.env.MARK_PG_HOST ? { database: defaultDatabase } : {},
+);

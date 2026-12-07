@@ -1,6 +1,7 @@
 import express from "express";
 import cors from "cors";
 import { z } from "zod";
+import { resolve } from "path";
 import {
   type InterpretRequest,
   parseDeviceId,
@@ -28,6 +29,8 @@ import { defaultEmergencyStop } from "../../../packages/orchestrator/src/index.t
 import { defaultIdempotency } from "../../../packages/cache/src/index.ts";
 import type { Session } from "../../../packages/auth/src/index.ts";
 import { runtimeConfig } from "./config.ts";
+import { defaultDatabase } from "../../../packages/database/src/index.ts";
+import { defaultCache } from "../../../packages/cache/src/index.ts";
 
 // ---------------------------------------------------------------------------
 // AuthContext type — identity is derived solely from the verified session.
@@ -711,8 +714,18 @@ export function createApp() {
   app.get("/health/live", (_req, res) => {
     res.status(200).json({ status: "ok", service: "mark-api" });
   });
-  app.get("/health/ready", (_req, res) => {
-    res.status(200).json({ status: "ready", service: "mark-api", environment: runtimeConfig.nodeEnv });
+  app.get("/health/ready", async (_req, res) => {
+    const [database, redis] = await Promise.all([
+      defaultDatabase.ping(),
+      runtimeConfig.redisUrl ? defaultCache.ping() : Promise.resolve(true),
+    ]);
+    const ready = database && redis;
+    res.status(ready ? 200 : 503).json({
+      status: ready ? "ready" : "not_ready",
+      service: "mark-api",
+      environment: runtimeConfig.nodeEnv,
+      dependencies: { postgres: database, redis },
+    });
   });
 
   // ---------------------------------------------------------------------------
@@ -2081,7 +2094,30 @@ export function createApp() {
 if (process.argv[1]?.includes("apps/api/src/index.ts") || process.argv[1]?.endsWith("index.ts")) {
   const app = createApp();
   const port = runtimeConfig.port;
-  app.listen(port, () => {
-    console.log(`MARK API listening on http://localhost:${port}`);
+  const start = async () => {
+    if (runtimeConfig.nodeEnv === "production") {
+      const migrationsDir = resolve(process.cwd(), "packages/database/migrations");
+      await defaultDatabase.migrate(migrationsDir);
+      if (!(await defaultDatabase.ping()) || !(await defaultCache.ping())) {
+        throw new Error("Production dependencies are not ready; refusing to start MARK API");
+      }
+    }
+    const server = app.listen(port, () => {
+      console.log(`MARK API listening on http://localhost:${port}`);
+    });
+    let shuttingDown = false;
+    const shutdown = async (signal: string) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      console.log(`[api] received ${signal}; draining HTTP connections`);
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await Promise.all([defaultCache.close(), defaultDatabase.close()]);
+    };
+    process.once("SIGTERM", () => void shutdown("SIGTERM"));
+    process.once("SIGINT", () => void shutdown("SIGINT"));
+  };
+  start().catch((error: unknown) => {
+    console.error("MARK API failed to start:", error);
+    process.exitCode = 1;
   });
 }

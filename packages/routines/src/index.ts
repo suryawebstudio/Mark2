@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { UserId, AccountId } from "../../schemas/src/index.ts";
+import { defaultDatabase } from "../../database/src/index.ts";
 import type { Database } from "../../database/src/index.ts";
 
 // ---------------------------------------------------------------------------
@@ -718,7 +719,9 @@ export class RoutineEngine {
   }
 }
 
-export const defaultRoutines = new RoutineEngine();
+export const defaultRoutines = new RoutineEngine(
+  process.env.DATABASE_URL || process.env.MARK_PG_HOST ? { database: defaultDatabase } : {},
+);
 
 // Parse a spending limit string like "$100", "100 USD", "50.50" into a number.
 // Returns null if the limit cannot be parsed (unlimited).
