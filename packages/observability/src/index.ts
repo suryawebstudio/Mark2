@@ -378,21 +378,23 @@ export class ObservabilityService {
     return alert;
   }
 
-  async resolveAlert(id: string): Promise<Alert | undefined> {
+  async resolveAlert(id: string, accountId?: AccountId): Promise<Alert | undefined> {
     if (this.useDb) {
-      const all = await this.dbListAlerts(undefined, undefined);
+      const all = await this.dbListAlerts(undefined, accountId);
       const alert = all.find((a) => a.id === id);
       if (!alert) return undefined;
       if (this.database) {
         await this.database.query(
-          `UPDATE observability_alerts SET resolved_at = $2 WHERE id = $1`,
-          [id, new Date().toISOString()],
+          `UPDATE observability_alerts SET resolved_at = $2
+           WHERE id = $1 AND ($3::uuid IS NULL OR account_id = $3)`,
+          [id, new Date().toISOString(), accountId ?? null],
         );
       }
       return { ...alert, resolvedAt: new Date().toISOString() };
     }
     const alert = this.alerts.get(id);
     if (!alert) return undefined;
+    if (accountId && alert.accountId !== accountId) return undefined;
     alert.resolvedAt = new Date().toISOString();
     this.alerts.set(id, alert);
     return alert;

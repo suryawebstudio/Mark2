@@ -334,6 +334,14 @@ export class Orchestrator {
     return conversation;
   }
 
+  async getConversationAsync(id: string): Promise<Conversation | undefined> {
+    if (this.useDb) {
+      const conversation = await this.dbGetConversation(id);
+      return conversation ?? undefined;
+    }
+    return this.conversations.get(id);
+  }
+
   appendMessage(conversationId: string, role: string, content: string): Message {
     const list = this.messages.get(conversationId) ?? [];
     const message: Message = {

@@ -939,6 +939,13 @@ export function createApp() {
       if (!targetConvId) {
         const conv = defaultOrchestrator.createConversation(ctx.userId, ctx.deviceId, "Conversation", accountId);
         targetConvId = conv.id;
+      } else {
+        const existingConversation = await defaultOrchestrator.getConversationAsync(targetConvId);
+        if (!existingConversation) return res.status(404).json({ error: "Conversation not found" });
+        if (existingConversation.userId !== ctx.userId) return res.status(403).json({ error: "Forbidden" });
+        if (ctx.accountId && existingConversation.accountId !== ctx.accountId) {
+          return res.status(403).json({ error: "Forbidden" });
+        }
       }
 
       defaultOrchestrator.appendMessage(targetConvId, "user", text);
@@ -1006,6 +1013,12 @@ export function createApp() {
   // Confirm a pending task
   app.post("/v1/tasks/:id/confirm", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
+    const existingTask = await defaultOrchestrator.getTaskAsync(req.params.id);
+    if (!existingTask) return res.status(404).json({ error: "Task not found" });
+    if (existingTask.userId !== ctx.userId) return res.status(403).json({ error: "Forbidden" });
+    if (ctx.accountId && existingTask.accountId && existingTask.accountId !== ctx.accountId) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
     const { task, confirmed } = await defaultOrchestrator.confirmTaskAsync(req.params.id, ctx.userId);
     if (!confirmed) return res.status(409).json({ error: "Task not awaiting confirmation" });
     res.json({ task });
@@ -1038,8 +1051,14 @@ export function createApp() {
   });
 
   // Capabilities for a device
-  app.get("/v1/capabilities/:deviceId", requireAuth, (_req, res) => {
+  app.get("/v1/capabilities/:deviceId", requireAuth, async (_req, res) => {
+    const ctx = _req.authContext!;
     const deviceId = _req.params.deviceId;
+    const device = await defaultAuth.getDevice(parseDeviceId(deviceId));
+    if (!device) return res.status(404).json({ error: "Device not found" });
+    if (device.userId !== ctx.userId || (ctx.accountId && device.accountId !== ctx.accountId)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
     const capabilities = [
       { deviceId, capability: "chat", available: true },
       { deviceId, capability: "web_search", available: true },
@@ -1332,7 +1351,7 @@ export function createApp() {
     await defaultEmergencyStop.requireNotStopped();
     const body = parseBody(req, AnalyticsRegisterMetricSchema);
     if (!body) return res.status(400).json({ error: "Invalid request body" });
-    const { id, name, formula, unit, currency, timezone, fiscalPeriod, source, owner } = body;
+    const { id, name, formula, unit, currency, timezone, fiscalPeriod, source } = body;
     if (!id || !name || !formula || !unit || !source) {
       return res.status(400).json({ error: "Missing metric fields" });
     }
@@ -1358,7 +1377,7 @@ export function createApp() {
         timezone: timezone ?? "UTC",
         fiscalPeriod: fiscalPeriod ?? "calendar_month",
         source,
-        owner: owner ?? ctx.userId,
+        owner: ctx.userId,
       });
       const result = { registered: true, metric: { id, name, formula, unit, source } };
       await completeIdempotency(key, result);
@@ -1371,6 +1390,11 @@ export function createApp() {
 
   app.post("/v1/analytics/metrics/:id/value", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
+    const metric = await defaultAnalytics.getMetricAsync(req.params.id);
+    if (!metric) return res.status(404).json({ error: "Metric not found" });
+    if ((metric.owner && metric.owner !== ctx.userId) || (ctx.accountId && metric.accountId !== ctx.accountId)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
     const body = parseBody(req, AnalyticsRecordValueSchema);
     if (!body) return res.status(400).json({ error: "Invalid request body" });
     const { value, asOf, dateRangeStart, dateRangeEnd, assumptions, isForecast } = body;
@@ -1403,6 +1427,12 @@ export function createApp() {
     const query = parseQuery(req, AnalyticsQuerySchema);
     if (!query) return res.status(400).json({ error: "Invalid query parameters" });
     const { metric, dateRangeStart, dateRangeEnd } = query;
+    const metricDefinition = await defaultAnalytics.getMetricAsync(metric);
+    if (!metricDefinition) return res.status(404).json({ error: "Metric not found" });
+    if ((metricDefinition.owner && metricDefinition.owner !== ctx.userId)
+      || (ctx.accountId && metricDefinition.accountId !== ctx.accountId)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
     try {
       const values = defaultAnalytics.query({
         userId: ctx.userId,
@@ -1425,6 +1455,13 @@ export function createApp() {
     const { title, metrics } = body;
     if (!title || !metrics) return res.status(400).json({ error: "Missing title or metrics" });
     try {
+      for (const requestedMetric of metrics) {
+        const metric = await defaultAnalytics.getMetricAsync(requestedMetric.metricId);
+        if (!metric) return res.status(404).json({ error: "Metric not found" });
+        if ((metric.owner && metric.owner !== ctx.userId) || (ctx.accountId && metric.accountId !== ctx.accountId)) {
+          return res.status(403).json({ error: "Forbidden" });
+        }
+      }
       const report = await defaultAnalytics.buildReport({ userId: ctx.userId, accountId: ctx.accountId, title, metrics });
       res.json({ report });
     } catch (err: any) {
@@ -1432,12 +1469,17 @@ export function createApp() {
     }
   });
 
-  app.post("/v1/analytics/forecast", requireAuth, (req, res) => {
+  app.post("/v1/analytics/forecast", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     const body = parseBody(req, AnalyticsForecastSchema);
     if (!body) return res.status(400).json({ error: "Invalid request body" });
     const { metricId, periods, basis } = body;
     if (!metricId) return res.status(400).json({ error: "Missing metricId" });
+    const metric = await defaultAnalytics.getMetricAsync(metricId);
+    if (!metric) return res.status(404).json({ error: "Metric not found" });
+    if ((metric.owner && metric.owner !== ctx.userId) || (ctx.accountId && metric.accountId !== ctx.accountId)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
     try {
       const forecast = defaultAnalytics.forecast({ metricId, periods: periods ?? 5, basis: basis ?? "last_value", accountId: ctx.accountId });
       res.json({ forecast });
@@ -1613,8 +1655,14 @@ export function createApp() {
     res.json({ handoffs });
   });
 
-  app.post("/v1/handoff/:id/resolve", requireAuth, (_req, res) => {
-    const h = defaultHandoff.resolveHandoff(_req.params.id);
+  app.post("/v1/handoff/:id/resolve", requireAuth, async (_req, res) => {
+    const ctx = _req.authContext!;
+    const existing = await defaultHandoff.getHandoffAsync(_req.params.id);
+    if (!existing) return res.status(404).json({ error: "Handoff not found" });
+    if (existing.userId !== ctx.userId || (ctx.accountId && existing.accountId !== ctx.accountId)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+    const h = await defaultHandoff.resolveHandoffAsync(_req.params.id);
     if (!h) return res.status(404).json({ error: "Handoff not found" });
     res.json({ handoff: h });
   });
@@ -1875,8 +1923,14 @@ export function createApp() {
     res.json({ device, emergencyStop: false });
   });
 
-  app.get("/v1/connected/devices/:deviceId/commands", requireAuth, (_req, res) => {
-    const commands = defaultConnected.listCommands(_req.params.deviceId);
+  app.get("/v1/connected/devices/:deviceId/commands", requireAuth, async (_req, res) => {
+    const ctx = _req.authContext!;
+    const device = await defaultConnected.getDeviceAsync(_req.params.deviceId);
+    if (!device) return res.status(404).json({ error: "Device not found" });
+    if (device.userId !== ctx.userId || (ctx.accountId && device.accountId !== ctx.accountId)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+    const commands = await defaultConnected.listCommandsAsync(_req.params.deviceId, ctx.accountId);
     res.json({ commands });
   });
 
@@ -1956,7 +2010,8 @@ export function createApp() {
   });
 
   app.post("/v1/observability/alerts/:id/resolve", requireAuth, async (_req, res) => {
-    const alert = await defaultObservability.resolveAlert(_req.params.id);
+    const ctx = _req.authContext!;
+    const alert = await defaultObservability.resolveAlert(_req.params.id, ctx.accountId);
     if (!alert) return res.status(404).json({ error: "Alert not found" });
     res.json({ alert });
   });

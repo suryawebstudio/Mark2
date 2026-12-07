@@ -1409,6 +1409,22 @@ async function runConnectedSuite(): Promise<TestSuiteResult> {
         assert(listY.length === 1, "only device for acct-y");
         assert(listY[0]!.type === "lock", "device type correct");
       }),
+      test("connected command history filters by account", async () => {
+        const d = await defaultConnected.registerDevice({
+          userId: UUID1 as any,
+          accountId: "acct-command-a" as any,
+          type: "light",
+          platform: "web",
+        });
+        await defaultConnected.commandDevice({
+          deviceId: d.id,
+          userId: UUID1 as any,
+          accountId: "acct-command-a" as any,
+          command: "turn_on",
+        });
+        assert(defaultConnected.listCommands(d.id, "acct-command-a" as any).length === 1, "owner account sees command");
+        assert(defaultConnected.listCommands(d.id, "acct-command-b" as any).length === 0, "other account cannot see command");
+      }),
     ],
   });
 }
@@ -1477,6 +1493,11 @@ async function runObservabilitySuite(): Promise<TestSuiteResult> {
         defaultObservability.log("info", "test log", "svc", {}, "acct-obs-1" as any);
         const logs = defaultObservability.getLogs(undefined, undefined, "acct-obs-1" as any);
         assert(logs.length >= 1, "log for acct-obs-1");
+      }),
+      test("alert resolution enforces account scope", async () => {
+        const alert = await defaultObservability.triggerAlert("tenant_scope", "warning", "account A", "acct-alert-a" as any);
+        assert(await defaultObservability.resolveAlert(alert.id, "acct-alert-b" as any) === undefined, "other account cannot resolve alert");
+        assert((await defaultObservability.resolveAlert(alert.id, "acct-alert-a" as any))?.resolvedAt !== undefined, "owner account resolves alert");
       }),
     ],
   });

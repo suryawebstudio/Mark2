@@ -146,8 +146,14 @@ export class ConnectedEnvironmentsService {
     }));
   }
 
-  private async dbListCommands(deviceId: string): Promise<DeviceCommand[]> {
+  private async dbListCommands(deviceId: string, accountId?: AccountId): Promise<DeviceCommand[]> {
     if (!this.database) return [];
+    const params: unknown[] = [deviceId];
+    let accountClause = "";
+    if (accountId) {
+      accountClause = " AND account_id = $2";
+      params.push(accountId);
+    }
     const rows = await this.database.query<DeviceCommand & {
       device_id: string; user_id: string; account_id?: string;
       parameters: unknown; result: unknown;
@@ -156,8 +162,8 @@ export class ConnectedEnvironmentsService {
                account_id AS "accountId", command, parameters, risk,
                requires_confirmation AS "requiresConfirmation",
                executed_at AS "executedAt", result, hardware_enforced AS "hardwareEnforced"
-       FROM connected_commands WHERE device_id = $1 ORDER BY executed_at DESC`,
-      [deviceId],
+       FROM connected_commands WHERE device_id = $1${accountClause} ORDER BY executed_at DESC`,
+      params,
     );
     return rows.map((r) => ({
       id: r.id,
@@ -402,11 +408,11 @@ export class ConnectedEnvironmentsService {
     return all.filter((c) => c.accountId === accountId);
   }
 
-  async listCommandsAsync(deviceId: string): Promise<DeviceCommand[]> {
+  async listCommandsAsync(deviceId: string, accountId?: AccountId): Promise<DeviceCommand[]> {
     if (this.useDb) {
-      return this.dbListCommands(deviceId);
+      return this.dbListCommands(deviceId, accountId);
     }
-    return Promise.resolve(this.listCommands(deviceId));
+    return Promise.resolve(this.listCommands(deviceId, accountId));
   }
 
   async setDeviceOnline(deviceId: string, online: boolean): Promise<SmartDevice | undefined> {
