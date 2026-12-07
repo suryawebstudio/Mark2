@@ -194,6 +194,21 @@ Unauthenticated process probes:
 
 `GET /v1/observability/metrics` — recorded metrics
 
+`GET /metrics` — Prometheus-compatible process and HTTP metrics. This endpoint contains no request bodies, cookies, authorization headers, user IDs, account IDs, or model content. Restrict it to the monitoring network at the ingress/load-balancer layer.
+
+The API exports request counters and duration totals labelled only by HTTP method, normalized route, and status class. Scrape `/metrics` at least every 30 seconds and alert on:
+
+- Readiness failures or missing scrape data.
+- Sustained HTTP 5xx responses.
+- Increasing request duration.
+- Authentication/authorization denial spikes from application logs and existing observability metrics.
+
+### Structured logs
+
+The API writes one JSON object per line to stdout/stderr. Request events include `timestamp`, `level`, `service`, `message`, `requestId`, `method`, normalized `route`, `statusCode`, and `durationMs`. The client-provided `X-Request-ID` is accepted only when it matches a bounded safe-character pattern; otherwise MARK generates a UUID and returns it in the response header. Request bodies, cookies, authorization headers, passwords, tokens, model prompts, and camera content are never logged by this middleware.
+
+Ship stdout/stderr to the centralized log collector without parsing human-readable prefixes. Retain security and error logs according to the incident-response policy, and configure log rotation/quotas so logging cannot exhaust the container filesystem.
+
 Key metrics to monitor:
 - `task_completion` — task success rate
 - `duplicate_action` — idempotent replay rate
@@ -206,8 +221,20 @@ Key metrics to monitor:
 ### API Server
 
 ```bash
-NODE_ENV=production PORT=4000 DATABASE_URL=postgres://... npm run start:api
+NODE_ENV=production PORT=4000 \
+  DATABASE_URL=postgres://... REDIS_URL=rediss://... \
+  MARK_CORS_ORIGINS=https://app.example.com \
+  SESSION_SECRET=... CSRF_SECRET=... \
+  npm run start:api
 ```
+
+Configure the deployment with:
+
+- Startup probe: process launch; do not send traffic until startup migrations and dependency checks complete.
+- Liveness probe: `GET /health/live`.
+- Readiness probe: `GET /health/ready`; remove the instance from service on HTTP 503.
+- Metrics scrape: `GET /metrics` from the monitoring network only.
+- Graceful termination: send SIGTERM, allow the configured drain window to complete, then force-stop only after the drain timeout.
 
 ### Web Frontend
 
@@ -220,6 +247,16 @@ npm run build
 ### Docker (recommended)
 
 Use multi-stage builds. Do not include `node_modules` in the final image. Run as non-root user.
+
+### Rollback
+
+Deploy immutable image/version identifiers and keep the previous known-good image available. If a release causes elevated errors, failed readiness, migration errors, or unacceptable latency:
+
+1. Stop new rollout and preserve logs/metrics for the incident window.
+2. Route traffic to the last known-good application version if the database schema remains backward compatible.
+3. If a migration is not backward compatible, restore the database using the documented backup/restore runbook before reverting application code. Never run an unreviewed destructive down migration in production.
+4. Verify `/health/ready`, `/metrics`, authentication, tenant isolation, and one representative read/write workflow.
+5. Record the release, migration version, rollback time, observed impact, and follow-up remediation.
 
 ## Security Checklist
 

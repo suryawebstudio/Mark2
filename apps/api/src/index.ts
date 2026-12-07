@@ -31,6 +31,7 @@ import type { Session } from "../../../packages/auth/src/index.ts";
 import { runtimeConfig } from "./config.ts";
 import { defaultDatabase } from "../../../packages/database/src/index.ts";
 import { defaultCache } from "../../../packages/cache/src/index.ts";
+import { logProduction, renderPrometheusMetrics, requestObservabilityMiddleware } from "./observability.ts";
 
 // ---------------------------------------------------------------------------
 // AuthContext type — identity is derived solely from the verified session.
@@ -706,6 +707,7 @@ async function requireAuth(req: express.Request, res: express.Response, next: ex
 
 export function createApp() {
   const app = express();
+  app.use(requestObservabilityMiddleware());
   app.use(cors(corsOptions));
   app.use(express.json());
 
@@ -726,6 +728,9 @@ export function createApp() {
       environment: runtimeConfig.nodeEnv,
       dependencies: { postgres: database, redis },
     });
+  });
+  app.get("/metrics", (_req, res) => {
+    res.type("text/plain; version=0.0.4").send(renderPrometheusMetrics());
   });
 
   // ---------------------------------------------------------------------------
@@ -2103,7 +2108,7 @@ if (process.argv[1]?.includes("apps/api/src/index.ts") || process.argv[1]?.endsW
       }
     }
     const server = app.listen(port, () => {
-      console.log(`MARK API listening on http://localhost:${port}`);
+      logProduction("info", "api_started", { port, environment: runtimeConfig.nodeEnv });
     });
     let shuttingDown = false;
     const shutdown = async (signal: string) => {
@@ -2117,7 +2122,9 @@ if (process.argv[1]?.includes("apps/api/src/index.ts") || process.argv[1]?.endsW
     process.once("SIGINT", () => void shutdown("SIGINT"));
   };
   start().catch((error: unknown) => {
-    console.error("MARK API failed to start:", error);
+    logProduction("error", "api_start_failed", {
+      error: error instanceof Error ? error.message : "unknown_error",
+    });
     process.exitCode = 1;
   });
 }
