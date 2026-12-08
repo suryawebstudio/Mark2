@@ -262,6 +262,16 @@ npm run security:release
 
 The release gate runs `npm audit --omit=dev`, scans repository history with Gitleaks, generates application and image CycloneDX SBOMs, builds the image, and fails on unfixed HIGH or CRITICAL Trivy findings. SBOM files are written to `artifacts/release-security/` locally and uploaded as CI artifacts by `.github/workflows/release-security.yml`; they are not committed to the repository.
 
+### Deployment Rehearsal
+
+Run the isolated production-mode smoke test before deploying the exact release commit:
+
+```bash
+npm run test:production-rehearsal
+```
+
+The rehearsal builds the production Docker image, starts PostgreSQL 16 and Redis 7.4, waits for `/health/ready`, and verifies `/health/live` plus Prometheus metrics. It then exercises production-mode registration, authenticated session access, CSRF rejection and acceptance, PostgreSQL-backed session persistence across an API restart, SIGTERM connection draining, service recovery, migration version 14, and the persisted user count. The temporary services use host ports `55432`, `56379`, and `54000` and are removed automatically when the test exits. Docker bridge networking is unavailable in the sandbox runner, so the rehearsal intentionally uses host networking; production deployments should use the platform's normal private service network.
+
 ### Rollback
 
 Deploy immutable image/version identifiers and keep the previous known-good image available. If a release causes elevated errors, failed readiness, migration errors, or unacceptable latency:

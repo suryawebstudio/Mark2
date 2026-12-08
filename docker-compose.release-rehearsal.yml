@@ -1,0 +1,47 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: mark2-postgres-release-rehearsal
+    network_mode: host
+    environment:
+      POSTGRES_DB: mark2_release
+      POSTGRES_USER: mark2
+      POSTGRES_PASSWORD: mark2_release_password
+    command: ["postgres", "-p", "55432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mark2 -d mark2_release -p 55432"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    tmpfs:
+      - /var/lib/postgresql/data
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: mark2-redis-release-rehearsal
+    network_mode: host
+    command: ["redis-server", "--port", "56379", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "-p", "56379", "PING"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  api:
+    image: mark2:release-rehearsal
+    container_name: mark2-api-release-rehearsal
+    network_mode: host
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: "54000"
+      MARK_CORS_ORIGINS: https://app.example.com
+      DATABASE_URL: postgres://mark2:mark2_release_password@127.0.0.1:55432/mark2_release
+      REDIS_URL: redis://127.0.0.1:56379
+      SESSION_SECRET: rehearsal-session-secret-012345678901234567890123
+      CSRF_SECRET: rehearsal-csrf-secret-012345678901234567890123
+      MODEL_GATEWAY_PROVIDER: mock

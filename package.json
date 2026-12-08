@@ -17,6 +17,7 @@
     "test": "tsx packages/testing/src/runner.ts",
     "test:postgres": "bash scripts/test-postgres.sh",
     "test:postgres:backup-restore": "bash scripts/test-postgres-backup-restore.sh",
+    "test:production-rehearsal": "bash scripts/test-production-rehearsal.sh",
     "security:release": "bash scripts/security-release-check.sh"
   },
   "dependencies": {

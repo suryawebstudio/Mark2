@@ -65,16 +65,18 @@ export class Cache {
     this.redisAvailable = redisUrl !== undefined || options.host !== undefined || envPort !== undefined || process.env.MARK_REDIS_HOST !== undefined || process.env.MARK_REDIS_PORT !== undefined;
 
     const redisOptions = {
-      host: options.host ?? process.env.MARK_REDIS_HOST ?? "localhost",
-      port: options.port ?? envPort ?? 6379,
-      password: options.password ?? process.env.MARK_REDIS_PASSWORD,
-      db: options.db ?? envDb ?? 0,
       lazyConnect: true,
       maxRetriesPerRequest: options.maxRetriesPerRequest ?? 3,
       enableOfflineQueue: false,
       retryStrategy: () => undefined,
     };
-    this.redis = redisUrl ? new Redis(redisUrl, redisOptions) : new Redis(redisOptions);
+    this.redis = redisUrl ? new Redis(redisUrl, redisOptions) : new Redis({
+      ...redisOptions,
+      host: options.host ?? process.env.MARK_REDIS_HOST ?? "localhost",
+      port: options.port ?? envPort ?? 6379,
+      password: options.password ?? process.env.MARK_REDIS_PASSWORD,
+      db: options.db ?? envDb ?? 0,
+    });
 
     this.redis.on("error", (err: Error) => {
       console.error("[cache] redis error:", err.message);
@@ -98,6 +100,9 @@ export class Cache {
   /** Check whether the Redis connection is currently healthy. */
   async ping(): Promise<boolean> {
     try {
+      if (this.redis.status === "wait") {
+        await this.redis.connect();
+      }
       const result = await this.redis.ping();
       return result === "PONG";
     } catch {
