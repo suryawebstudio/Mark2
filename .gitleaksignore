@@ -1,0 +1,2 @@
+# Local-only release-rehearsal CSRF fixture; not a production credential.
+f84e47fe75eb5f8ab1b03996d349b6f8dc4f84fdcbcaa4b31747a10e794ffcbd:docker-compose.release-rehearsal.yml:generic-api-key:46

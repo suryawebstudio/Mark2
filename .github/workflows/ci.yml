@@ -10,8 +10,23 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECKOUT_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.ref }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          auth_header=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          auth_config='http.https://github.com/.extraheader'
+          git config --local "$auth_config" "AUTHORIZATION: basic $auth_header"
+          trap 'git config --local --unset-all "$auth_config" >/dev/null 2>&1 || true' EXIT
+          git fetch --depth=1 --no-tags --no-recurse-submodules origin "+${CHECKOUT_REF}:refs/remotes/ci/checkout"
+          git checkout --force --detach refs/remotes/ci/checkout
+          git config --local --unset-all "$auth_config"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4

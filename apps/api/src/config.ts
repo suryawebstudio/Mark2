@@ -10,8 +10,10 @@ const RuntimeConfigSchema = z.object({
   csrfSecret: z.string().optional(),
   databaseUrl: z.string().url().optional(),
   redisUrl: z.string().url().optional(),
-  modelGatewayProvider: z.string().default("mock"),
+  modelGatewayProvider: z.enum(["mock", "gemini", "openai", "anthropic", "local"]).default("mock"),
   modelGatewayApiKey: z.string().optional(),
+  modelGatewayModel: z.string().min(1).default("gemini-2.5-flash"),
+  modelGatewayRateLimitPerMinute: z.number().int().min(1).max(10000).default(60),
 });
 
 export type RuntimeConfig = z.infer<typeof RuntimeConfigSchema>;
@@ -33,6 +35,8 @@ function readConfig(env: NodeJS.ProcessEnv): RuntimeConfig {
   const redisUrl = env.REDIS_URL?.trim() || undefined;
   const modelGatewayProvider = env.MODEL_GATEWAY_PROVIDER?.trim() || "mock";
   const modelGatewayApiKey = env.MODEL_GATEWAY_API_KEY?.trim() || undefined;
+  const modelGatewayModel = env.MODEL_GATEWAY_MODEL?.trim() || "gemini-2.5-flash";
+  const modelGatewayRateLimitPerMinute = Number(env.MODEL_GATEWAY_RATE_LIMIT_PER_MINUTE ?? 60);
 
   const config = RuntimeConfigSchema.parse({
     nodeEnv,
@@ -44,6 +48,8 @@ function readConfig(env: NodeJS.ProcessEnv): RuntimeConfig {
     redisUrl,
     modelGatewayProvider,
     modelGatewayApiKey,
+    modelGatewayModel,
+    modelGatewayRateLimitPerMinute,
   });
 
   const errors: string[] = [];
