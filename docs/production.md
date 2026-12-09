@@ -20,8 +20,9 @@ This document covers production deployment, configuration, backup, and operation
 | `BCRYPT_ROUNDS` | No | `12` | Password hashing cost factor |
 | `RATE_LIMIT_WINDOW_MS` | No | `60000` | Rate limit window in ms |
 | `RATE_LIMIT_MAX` | No | `100` | Max requests per window per IP |
-| `MODEL_GATEWAY_PROVIDER` | No | `mock` | `mock`\|`openai`\|`anthropic`\|`local` |
-| `MODEL_GATEWAY_API_KEY` | No | — | API key for real model provider |
+| `MODEL_GATEWAY_PROVIDER` | No | `mock` | `mock` or `gemini` (other provider adapters are not implemented) |
+| `MODEL_GATEWAY_MODEL` | No | `gemini-2.5-flash` | Gemini model name used for conversation replies |
+| `MODEL_GATEWAY_API_KEY` | Gemini | — | Gemini API key; store as a Render secret and never expose it to the browser |
 | `MODEL_GATEWAY_RATE_LIMIT_PER_MINUTE` | No | `60` | Model gateway requests per minute per account |
 | `AUDIT_MAX_EVENTS` | No | `10000` | Max in-memory audit events |
 | `OBSERVABILITY_MAX_POINTS` | No | `10000` | Max in-memory metrics |
@@ -42,7 +43,7 @@ When `NODE_ENV=production`:
 - CSRF tokens are required on all state-changing requests
 - Session tokens have shorter TTL
 - Rate limits are enforced per account and per IP
-- Model gateway defaults to `mock` mode — real provider requires explicit `MODEL_GATEWAY_PROVIDER` and `MODEL_GATEWAY_API_KEY`
+- Model gateway defaults to `mock` mode — Gemini requires `MODEL_GATEWAY_PROVIDER=gemini` and `MODEL_GATEWAY_API_KEY`
 - Emergency stop is always available and cannot be disabled by AI
 - All write operations are idempotent where provider semantics allow
 - Audit logs are append-only and redact sensitive fields (passwords, tokens, secrets)

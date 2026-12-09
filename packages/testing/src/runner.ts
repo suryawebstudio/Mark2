@@ -1188,6 +1188,59 @@ async function runModelGatewaySuite(): Promise<TestSuiteResult> {
         }
         assert(threw === true, "real provider without apiKey throws");
       }),
+      test("Gemini sends server-side key and maps messages and response", async () => {
+        let capturedUrl = "";
+        let capturedInit: RequestInit | undefined;
+        const gw = new (await import("../../model-gateway/src/index.ts")).ModelGateway({
+          provider: "gemini",
+          apiKey: "test-gemini-key",
+          fetcher: async (input, init) => {
+            capturedUrl = String(input);
+            capturedInit = init;
+            return new Response(JSON.stringify({
+              candidates: [{ content: { parts: [{ text: "Hello from Gemini." }] } }],
+            }), { status: 200, headers: { "Content-Type": "application/json" } });
+          },
+        });
+        const response = await gw.chat({
+          model: "gemini-test-model",
+          messages: [
+            { role: "system", content: "Follow the system rule." },
+            { role: "user", content: "Hello" },
+            { role: "assistant", content: "Hi" },
+          ],
+          temperature: 0.2,
+          maxTokens: 120,
+          stream: false,
+          accountId: "acct-gemini" as any,
+        });
+        const headers = new Headers(capturedInit?.headers);
+        const body = JSON.parse(String(capturedInit?.body));
+        assert(capturedUrl.endsWith("/models/gemini-test-model:generateContent"), "Gemini model endpoint selected");
+        assert(headers.get("x-goog-api-key") === "test-gemini-key", "API key sent in request header");
+        assert(!capturedUrl.includes("test-gemini-key"), "API key is not in URL");
+        assert(body.systemInstruction.parts[0].text === "Follow the system rule.", "system instruction separated");
+        assert(body.contents[1].role === "model", "assistant role mapped to Gemini model role");
+        assert(body.generationConfig.maxOutputTokens === 120, "token limit mapped to Gemini config");
+        assert(response.message.content === "Hello from Gemini.", "Gemini text returned");
+        assert(response.isMock === false && response.provider === "gemini", "response marked as real Gemini output");
+      }),
+      test("Gemini provider errors surface without substituting a mock answer", async () => {
+        const gw = new (await import("../../model-gateway/src/index.ts")).ModelGateway({
+          provider: "gemini",
+          apiKey: "test-gemini-key",
+          fetcher: async () => new Response(JSON.stringify({ error: { message: "Quota exceeded" } }), { status: 429 }),
+        });
+        let error = "";
+        try {
+          await gw.chat({ model: "gemini-test-model", messages: [{ role: "user", content: "Hello" }], stream: false });
+        } catch (err) {
+          error = err instanceof Error ? err.message : String(err);
+        }
+        assert(error.includes("Quota exceeded"), "Gemini API error is reported");
+        assert(!error.includes("test-gemini-key"), "API key is not included in errors");
+        assert(gw.getMetrics().errors === 1, "provider error counted");
+      }),
       test("list calls returns empty in memory mode", async () => {
         const gw = new (await import("../../model-gateway/src/index.ts")).ModelGateway({ provider: "mock" });
         const calls = await gw.listCallsAsync();
