@@ -769,6 +769,7 @@ export function createApp() {
         user: result.user,
         expiresAt: result.expiresAt,
         refreshToken: result.refreshToken,
+        csrfToken: csrf,
       });
     } catch (err: any) {
       return res.status(400).json({ error: err.message });
@@ -801,6 +802,7 @@ export function createApp() {
         user: result.user,
         expiresAt: result.expiresAt,
         refreshToken: result.refreshToken,
+        csrfToken: csrf,
       });
     } catch (err: any) {
       return res.status(400).json({ error: err.message });
@@ -829,6 +831,7 @@ export function createApp() {
         user: result.user,
         expiresAt: result.expiresAt,
         refreshToken: result.refreshToken,
+        csrfToken: csrf,
       });
     } catch (err: any) {
       return res.status(400).json({ error: err.message });
@@ -842,6 +845,8 @@ export function createApp() {
   app.post("/v1/auth/logout", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     await defaultAuth.revokeSession(ctx.session.id);
+    const refreshToken = typeof req.body?.refreshToken === "string" ? req.body.refreshToken : "";
+    if (refreshToken) await defaultAuth.revokeRefreshToken(refreshToken);
     clearCookie(res, ACCESS_TOKEN_COOKIE);
     clearCookie(res, CSRF_TOKEN_COOKIE);
     return res.json({ loggedOut: true });
@@ -866,11 +871,15 @@ export function createApp() {
 
   app.get("/v1/auth/session", requireAuth, (req, res) => {
     const ctx = req.authContext!;
+    const maxAge = Math.floor((new Date(ctx.session.expiresAt).getTime() - Date.now()) / 1000);
+    const csrf = crypto.randomUUID();
+    setCookie(res, CSRF_TOKEN_COOKIE, csrf, maxAge > 0 ? maxAge : 0);
     return res.json({
       userId: ctx.userId,
       accountId: ctx.accountId,
       deviceId: ctx.deviceId,
       expiresAt: ctx.session.expiresAt,
+      csrfToken: csrf,
     });
   });
 
