@@ -12,7 +12,7 @@ const RuntimeConfigSchema = z.object({
   redisUrl: z.string().url().optional(),
   modelGatewayProvider: z.enum(["mock", "gemini", "openai", "anthropic", "local"]).default("mock"),
   modelGatewayApiKey: z.string().optional(),
-  modelGatewayModel: z.string().min(1).default("gemini-2.5-flash"),
+  modelGatewayModel: z.string().min(1).default("gemini-3.5-flash-lite"),
   modelGatewayRateLimitPerMinute: z.number().int().min(1).max(10000).default(60),
   resendApiKey: z.string().optional(),
   authEmailFrom: z.string().min(1).optional(),
@@ -38,7 +38,7 @@ function readConfig(env: NodeJS.ProcessEnv): RuntimeConfig {
   const redisUrl = env.REDIS_URL?.trim() || undefined;
   const modelGatewayProvider = env.MODEL_GATEWAY_PROVIDER?.trim() || "mock";
   const modelGatewayApiKey = env.MODEL_GATEWAY_API_KEY?.trim() || undefined;
-  const modelGatewayModel = env.MODEL_GATEWAY_MODEL?.trim() || "gemini-2.5-flash";
+  const modelGatewayModel = env.MODEL_GATEWAY_MODEL?.trim() || "gemini-3.5-flash-lite";
   const modelGatewayRateLimitPerMinute = Number(env.MODEL_GATEWAY_RATE_LIMIT_PER_MINUTE ?? 60);
   const resendApiKey = env.RESEND_API_KEY?.trim() || undefined;
   const authEmailFrom = env.AUTH_EMAIL_FROM?.trim() || undefined;

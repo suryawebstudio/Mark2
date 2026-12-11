@@ -21,7 +21,7 @@ This document covers production deployment, configuration, backup, and operation
 | `RATE_LIMIT_WINDOW_MS` | No | `60000` | Rate limit window in ms |
 | `RATE_LIMIT_MAX` | No | `100` | Max requests per window per IP |
 | `MODEL_GATEWAY_PROVIDER` | No | `mock` | `mock` or `gemini` (other provider adapters are not implemented) |
-| `MODEL_GATEWAY_MODEL` | No | `gemini-2.5-flash` | Gemini model name used for conversation replies |
+| `MODEL_GATEWAY_MODEL` | No | `gemini-3.5-flash-lite` | Gemini model name used for conversation replies |
 | `MODEL_GATEWAY_API_KEY` | Gemini | — | Gemini API key; store as a Render secret and never expose it to the browser |
 | `MODEL_GATEWAY_RATE_LIMIT_PER_MINUTE` | No | `60` | Model gateway requests per minute per account |
 | `RESEND_API_KEY` | Password reset | — | Resend API key; without it the forgot-password endpoint is disabled |
