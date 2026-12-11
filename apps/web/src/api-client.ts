@@ -92,6 +92,18 @@ class MarkApiClient {
 
     const contentType = response.headers.get("content-type") || "";
     const payload = contentType.includes("application/json") ? await response.json().catch(() => ({})) : await response.text();
+    if (
+      response.status === 403 &&
+      retry &&
+      this.refreshToken &&
+      typeof payload === "object" &&
+      payload &&
+      "error" in payload &&
+      String(payload.error).toLowerCase().includes("csrf")
+    ) {
+      const refreshed = await this.refresh();
+      if (refreshed) return this.request<T>(path, init, false);
+    }
     if (!response.ok) {
       const message = typeof payload === "object" && payload && "error" in payload
         ? String(payload.error)
