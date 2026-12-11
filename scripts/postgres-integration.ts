@@ -31,12 +31,12 @@ async function main(): Promise<void> {
   console.log(`Database: ${process.env.MARK_PG_HOST ?? "127.0.0.1"}:${process.env.MARK_PG_PORT ?? "5432"}/${process.env.MARK_PG_DATABASE ?? "mark2_test"}`);
 
   const firstMigrations = await db.migrate(migrationsDir);
-  test("all migrations apply from a clean database", firstMigrations.length === 14);
-  test("schema reaches migration 14", Number(await db.version()) === 14);
+  test("all migrations apply from a clean database", firstMigrations.length === 15);
+  test("schema reaches migration 15", Number(await db.version()) === 15);
 
   const secondMigrations = await db.migrate(migrationsDir);
   test("migrations are idempotent", secondMigrations.length === 0);
-  test("migration tracking has one row per version", (await db.query<{ count: string }>("SELECT COUNT(*)::text AS count FROM schema_migrations"))[0].count === "14");
+  test("migration tracking has one row per version", (await db.query<{ count: string }>("SELECT COUNT(*)::text AS count FROM schema_migrations"))[0].count === "15");
 
   const auth = new AuthService({ database: db, accessTtlMs: 60_000, refreshTtlMs: 120_000 });
   const accountA = await auth.register({ email: "postgres-a@example.test", password: "correct horse battery staple" });
@@ -149,6 +149,17 @@ async function main(): Promise<void> {
   const command = await connected.commandDevice({ deviceId: device.id, userId: accountA.user.id, accountId: accountA.user.accountId, command: "turn_on" });
   test("device command persists with truthful simulation status", (command.result as { status: string }).status === "sandbox_simulated");
   test("device command history persists", (await connected.listCommandsAsync(device.id)).length === 1);
+
+  const resetAccount = await auth.register({ email: "postgres-reset@example.test", password: "OldPassword123!" });
+  const reset = await auth.createPasswordReset(resetAccount.user.email);
+  test("PostgreSQL password-reset token is issued", reset !== null);
+  test("PostgreSQL password reset succeeds", await auth.completePasswordReset(reset!.token, "NewPassword123!"));
+  test("PostgreSQL password-reset token cannot be reused", !(await auth.completePasswordReset(reset!.token, "AnotherPassword123!")));
+  test("password reset revokes the existing PostgreSQL session", (await auth.validateSession(resetAccount.accessToken)) === null);
+  test("password reset revokes the existing PostgreSQL refresh token", (await auth.refresh(resetAccount.refreshToken)) === null);
+  const resetDevices = await auth.listDevices(resetAccount.user.id);
+  const resetLogin = await auth.login({ email: resetAccount.user.email, password: "NewPassword123!", deviceId: resetDevices[0]!.id });
+  test("new password works in PostgreSQL mode", resetLogin.accessToken.startsWith("access_"));
 
   const counts = await db.query<{ users: string; approvals: string; routines: string; conversations: string; tasks: string; devices: string; commands: string }>(
     `SELECT
