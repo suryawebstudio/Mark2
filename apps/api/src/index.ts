@@ -1057,7 +1057,7 @@ export function createApp() {
 
       let targetConvId = conversationId;
       if (!targetConvId) {
-        const conv = defaultOrchestrator.createConversation(ctx.userId, ctx.deviceId, "Conversation", accountId);
+        const conv = await defaultOrchestrator.createConversationAsync(ctx.userId, ctx.deviceId, "Conversation", accountId);
         targetConvId = conv.id;
       } else {
         const existingConversation = await defaultOrchestrator.getConversationAsync(targetConvId);
@@ -1068,10 +1068,10 @@ export function createApp() {
         }
       }
 
-      defaultOrchestrator.appendMessage(targetConvId, "user", text);
+      await defaultOrchestrator.appendMessageAsync(targetConvId, "user", text);
 
       const interpretation = interpret({ text, userId: ctx.userId, deviceId: ctx.deviceId, conversationId: targetConvId as ConversationId });
-      const { task, confirmationCard } = defaultOrchestrator.createTask({
+      const { task, confirmationCard } = await defaultOrchestrator.createTaskAsync({
         userId: ctx.userId,
         deviceId: ctx.deviceId,
         conversationId: targetConvId,
@@ -1107,7 +1107,7 @@ export function createApp() {
         accountId,
       });
       const assistantMessage = modelResponse.message.content;
-      defaultOrchestrator.appendMessage(targetConvId, "assistant", assistantMessage);
+      await defaultOrchestrator.appendMessageAsync(targetConvId, "assistant", assistantMessage);
 
       const result = {
         conversationId: targetConvId,
