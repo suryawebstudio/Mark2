@@ -1,3 +1,4 @@
+import { createHash } from "crypto";
 import express from "express";
 import cors from "cors";
 import { z } from "zod";
@@ -29,6 +30,7 @@ import { defaultEmergencyStop } from "../../../packages/orchestrator/src/index.t
 import { defaultIdempotency } from "../../../packages/cache/src/index.ts";
 import type { Session } from "../../../packages/auth/src/index.ts";
 import { runtimeConfig } from "./config.ts";
+import { sendPasswordResetEmail } from "./password-reset-email.ts";
 import { defaultDatabase } from "../../../packages/database/src/index.ts";
 import { defaultCache } from "../../../packages/cache/src/index.ts";
 import { logProduction, renderPrometheusMetrics, requestObservabilityMiddleware } from "./observability.ts";
@@ -86,6 +88,15 @@ export const AuthRegisterSchema = z.object({
   email: z.string().email(),
   password: z.string().min(8),
   accountType: z.enum(["personal", "business", "organization"]).default("personal"),
+});
+
+export const AuthForgotPasswordSchema = z.object({
+  email: z.string().email(),
+});
+
+export const AuthResetPasswordSchema = z.object({
+  token: z.string().min(32).max(256),
+  password: z.string().min(8).max(128),
 });
 
 export const AuthLoginSchema = z.object({
@@ -773,6 +784,74 @@ export function createApp() {
       });
     } catch (err: any) {
       return res.status(400).json({ error: err.message });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Auth: forgot/reset password
+  // ---------------------------------------------------------------------------
+
+  app.post("/v1/auth/forgot-password", async (req, res) => {
+    const body = parseBody(req, AuthForgotPasswordSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+    if (!runtimeConfig.resendApiKey || !runtimeConfig.authEmailFrom) {
+      return res.status(503).json({ error: "Password reset email is not configured." });
+    }
+
+    const email = body.email.toLowerCase().trim();
+    const emailKey = createHash("sha256").update(email).digest("hex");
+    const ip = req.ip || req.socket.remoteAddress || "unknown";
+    const ipKey = createHash("sha256").update(ip).digest("hex");
+
+    try {
+      const [emailLimit, ipLimit] = await Promise.all([
+        defaultCache.rateLimitHit(`password-reset-email:${emailKey}`, 3600, 3),
+        defaultCache.rateLimitHit(`password-reset-ip:${ipKey}`, 900, 20),
+      ]);
+      if (emailLimit.limited || ipLimit.limited) {
+        return res.status(202).json({ message: "If an account with that email exists, reset instructions will be sent shortly." });
+      }
+
+      const reset = await defaultAuth.createPasswordReset(email);
+      if (reset) {
+        try {
+          await sendPasswordResetEmail({
+            apiKey: runtimeConfig.resendApiKey,
+            from: runtimeConfig.authEmailFrom,
+            to: reset.email,
+            webUrl: runtimeConfig.webUrl,
+            token: reset.token,
+          });
+        } catch {
+          // Return the same response for unknown accounts and provider failures.
+          console.error("[auth] password reset email delivery failed");
+        }
+      }
+      return res.status(202).json({ message: "If an account with that email exists, reset instructions will be sent shortly." });
+    } catch {
+      console.error("[auth] password reset request failed");
+      return res.status(503).json({ error: "Password reset is temporarily unavailable." });
+    }
+  });
+
+  app.post("/v1/auth/reset-password", async (req, res) => {
+    const body = parseBody(req, AuthResetPasswordSchema);
+    if (!body) return res.status(400).json({ error: "Invalid request body" });
+
+    const ip = req.ip || req.socket.remoteAddress || "unknown";
+    const ipKey = createHash("sha256").update(ip).digest("hex");
+    try {
+      const attemptLimit = await defaultCache.rateLimitHit(`password-reset-confirm:${ipKey}`, 900, 20);
+      if (attemptLimit.limited) {
+        return res.status(429).json({ error: "Too many password reset attempts. Try again later." });
+      }
+
+      const completed = await defaultAuth.completePasswordReset(body.token, body.password);
+      if (!completed) return res.status(400).json({ error: "The reset link is invalid or expired. Request a new link." });
+      return res.json({ passwordReset: true });
+    } catch {
+      console.error("[auth] password reset confirmation failed");
+      return res.status(503).json({ error: "Password reset is temporarily unavailable." });
     }
   });
 

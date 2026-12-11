@@ -5,7 +5,7 @@
 // cross-device handoff, emergency shutdown.
 // ---------------------------------------------------------------------------
 
-import { defaultAuth } from "../../auth/src/index.ts";
+import { AuthService, defaultAuth } from "../../auth/src/index.ts";
 import { AuditLogger, redact } from "../../audit/src/index.ts";
 import { defaultPolicy } from "../../policy/src/index.ts";
 import { nextState, validateTransition, buildPlan, advanceStep, currentStep } from "../../domain/src/index.ts";
@@ -66,6 +66,33 @@ async function runAuthSuite(): Promise<TestSuiteResult> {
         await assertThrowsAsync(async () => {
           await defaultAuth.register({ email: "dup@example.com", password: "Password123!" });
         }, "duplicate registration throws");
+      }),
+
+      test("password reset token is single-use, changes password, and revokes sessions", async () => {
+        const auth = new AuthService();
+        const email = `reset_${crypto.randomUUID()}@example.com`;
+        const registered = await auth.register({ email, password: "Password123!" });
+        const issued = await auth.createPasswordReset(email);
+        assert(issued !== null, "reset token issued for known user");
+        assert((await auth.createPasswordReset(`missing_${crypto.randomUUID()}@example.com`)) === null, "unknown user receives no token");
+
+        const changed = await auth.completePasswordReset(issued!.token, "NewPassword123!");
+        assert(changed, "valid reset token changes password");
+        assert((await auth.validateSession(registered.accessToken)) === null, "old access session is revoked");
+        assert((await auth.refresh(registered.refreshToken)) === null, "old refresh token is revoked");
+        assert(!(await auth.completePasswordReset(issued!.token, "AnotherPassword123!")), "reset token cannot be reused");
+
+        const devices = await auth.listDevices(registered.user.id);
+        const login = await auth.login({ email, password: "NewPassword123!", deviceId: devices[0]!.id });
+        assert(login.accessToken.startsWith("access_"), "new password works on the trusted device");
+
+        const concurrent = await auth.createPasswordReset(email);
+        assert(concurrent !== null, "second reset token issued");
+        const concurrentResults = await Promise.all([
+          auth.completePasswordReset(concurrent!.token, "ConcurrentOne123!"),
+          auth.completePasswordReset(concurrent!.token, "ConcurrentTwo123!"),
+        ]);
+        assert(concurrentResults.filter(Boolean).length === 1, "concurrent submissions consume the token once");
       }),
 
       test("login with correct password on trusted device succeeds", async () => {

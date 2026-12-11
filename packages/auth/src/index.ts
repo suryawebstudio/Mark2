@@ -33,6 +33,8 @@ const PAIRING_CODE_TTL_MS = 10 * 60 * 1000;
 const MAX_LOGIN_ATTEMPTS = 5;
 /** Lockout duration after max failed attempts: 15 minutes. */
 const LOCKOUT_MS = 15 * 60 * 1000;
+/** Password reset links expire after 30 minutes. */
+const PASSWORD_RESET_TTL_MS = 30 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -73,6 +75,12 @@ export interface RefreshTokenRecord {
   revokedAt: string | null;
   /** Rotation chain: id of the token that replaced this one. */
   replacedBy: string | null;
+}
+
+interface PasswordResetRecord {
+  userId: UserId;
+  expiresAt: string;
+  usedAt: string | null;
 }
 
 export interface Device {
@@ -205,6 +213,7 @@ export class AuthService {
   private devicesByUser = new Map<string, string[]>(); // userId -> deviceIds
   private integrationTokens = new Map<string, IntegrationToken>(); // "userId:provider" -> token
   private rateLimits = new Map<string, { attempts: number; lockedUntil: number | null }>();
+  private passwordResetTokens = new Map<string, PasswordResetRecord>(); // SHA-256 token hash -> record
 
   constructor(options: AuthServiceOptions = {}) {
     this.accessTtlMs = options.accessTtlMs ?? ACCESS_TTL_MS;
@@ -889,6 +898,122 @@ export class AuthService {
         updatedAt: user.updatedAt,
       },
     };
+  }
+
+  /** Create a one-time reset token. The caller must send the plaintext token only by email. */
+  async createPasswordReset(email: string): Promise<{ email: string; token: string } | null> {
+    const normalizedEmail = email.toLowerCase().trim();
+    const user = this.useDb
+      ? await this.dbFindUserByEmail(normalizedEmail)
+      : this.usersByEmail.get(normalizedEmail)
+        ? this.users.get(this.usersByEmail.get(normalizedEmail)!) ?? null
+        : null;
+    if (!user) return null;
+
+    const token = randomBytes(32).toString("base64url");
+    const tokenHash = hashToken(token);
+    const expiresAt = new Date(Date.now() + PASSWORD_RESET_TTL_MS).toISOString();
+
+    if (this.useDb) {
+      await this.database!.transaction(async (client) => {
+        await client.query(
+          `UPDATE password_reset_tokens SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL`,
+          [user.id],
+        );
+        await client.query(
+          `DELETE FROM password_reset_tokens WHERE user_id = $1 AND expires_at <= NOW()`,
+          [user.id],
+        );
+        await client.query(
+          `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at)
+           VALUES ($1, $2, $3, $4)`,
+          [randomUUID(), user.id, tokenHash, expiresAt],
+        );
+      });
+    } else {
+      const now = nowIso();
+      for (const [existingHash, record] of this.passwordResetTokens) {
+        if (record.userId === user.id && record.usedAt === null) {
+          this.passwordResetTokens.set(existingHash, { ...record, usedAt: now });
+        }
+        if (new Date(record.expiresAt).getTime() <= Date.now()) {
+          this.passwordResetTokens.delete(existingHash);
+        }
+      }
+      this.passwordResetTokens.set(tokenHash, { userId: user.id, expiresAt, usedAt: null });
+    }
+
+    return { email: user.email, token };
+  }
+
+  /** Consume a valid reset token, replace the password, and revoke every active session. */
+  async completePasswordReset(token: string, password: string): Promise<boolean> {
+    if (!token || password.length < 8 || password.length > 128) return false;
+    const tokenHash = hashToken(token);
+
+    if (this.useDb) {
+      const result = await this.database!.transaction(async (client) => {
+        const rows = (await client.query<{ id: string; userId: UserId }>(
+          `SELECT id, user_id AS "userId"
+           FROM password_reset_tokens
+           WHERE token_hash = $1 AND used_at IS NULL AND expires_at > NOW()
+           FOR UPDATE`,
+          [tokenHash],
+        )).rows;
+        if (rows.length === 0) return { reset: false, sessionIds: [] as string[] };
+
+        const consumed = (await client.query<{ id: string }>(
+          `UPDATE password_reset_tokens SET used_at = NOW()
+           WHERE id = $1 AND used_at IS NULL AND expires_at > NOW()
+           RETURNING id`,
+          [rows[0].id],
+        )).rows;
+        if (consumed.length === 0) return { reset: false, sessionIds: [] as string[] };
+
+        const passwordHash = await hashPassword(password);
+        const changed = (await client.query<{ id: string }>(
+          `UPDATE users SET password_hash = $2, updated_at = NOW() WHERE id = $1 RETURNING id`,
+          [rows[0].userId, passwordHash],
+        )).rows;
+        if (changed.length === 0) throw new Error("Password reset user is unavailable");
+
+        const sessions = (await client.query<{ id: string }>(
+          `DELETE FROM sessions WHERE user_id = $1 RETURNING id`,
+          [rows[0].userId],
+        )).rows;
+        await client.query(
+          `UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`,
+          [rows[0].userId],
+        );
+        return { reset: true, sessionIds: sessions.map((session) => session.id) };
+      });
+
+      if (!result.reset) return false;
+      if (this.cache) {
+        await Promise.all(result.sessionIds.map(async (sessionId) => {
+          try {
+            await this.cache!.delSession(sessionId);
+          } catch {
+            // PostgreSQL session rows were already deleted in the reset transaction.
+            console.error("[auth] reset session cache cleanup failed");
+          }
+        }));
+      }
+      return true;
+    }
+
+    const record = this.passwordResetTokens.get(tokenHash);
+    if (!record || record.usedAt !== null || new Date(record.expiresAt).getTime() <= Date.now()) return false;
+    const user = this.users.get(record.userId);
+    if (!user) return false;
+
+    this.passwordResetTokens.set(tokenHash, { ...record, usedAt: nowIso() });
+    user.passwordHash = await hashPassword(password);
+    user.updatedAt = nowIso();
+    this.users.set(user.id, user);
+    await this.revokeAllSessions(user.id);
+    await this.revokeAllRefreshTokens(user.id);
+    return true;
   }
 
   // ------------------------------------------------------------------
