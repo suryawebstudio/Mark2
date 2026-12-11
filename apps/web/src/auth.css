@@ -1,0 +1,65 @@
+.auth-password-field {
+  position: relative;
+  width: 100%;
+}
+
+.auth-password-field input {
+  padding-right: 66px;
+}
+
+.auth-form .auth-password-toggle {
+  position: absolute;
+  top: 50%;
+  right: 10px;
+  min-height: 30px;
+  padding: 0 4px;
+  transform: translateY(-50%);
+  border: 0;
+  background: transparent;
+  color: #aeb3ac;
+  font-size: 9px;
+  cursor: pointer;
+}
+
+.auth-form .auth-password-toggle:hover {
+  color: #f0f1ee;
+}
+
+.auth-form .auth-password-toggle:focus-visible,
+.auth-form .auth-secondary:focus-visible {
+  outline: 2px solid rgba(230, 235, 230, .55);
+  outline-offset: 3px;
+}
+
+.auth-form .auth-secondary {
+  align-self: flex-end;
+  padding: 1px 0;
+  border: 0;
+  background: transparent;
+  color: #aeb3ac;
+  font-size: 10px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.auth-form .auth-secondary:hover {
+  color: #f0f1ee;
+}
+
+.auth-status {
+  padding: 10px 11px;
+  border: 1px solid rgba(126, 164, 139, .32);
+  border-radius: 6px;
+  background: rgba(73, 112, 85, .12);
+  color: #b9d2be;
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.auth-reset-copy {
+  margin: 0 0 6px;
+  color: #858a83;
+  font-size: 10px;
+  line-height: 1.6;
+}

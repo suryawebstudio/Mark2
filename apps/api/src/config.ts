@@ -14,6 +14,9 @@ const RuntimeConfigSchema = z.object({
   modelGatewayApiKey: z.string().optional(),
   modelGatewayModel: z.string().min(1).default("gemini-2.5-flash"),
   modelGatewayRateLimitPerMinute: z.number().int().min(1).max(10000).default(60),
+  resendApiKey: z.string().optional(),
+  authEmailFrom: z.string().min(1).optional(),
+  webUrl: z.string().url(),
 });
 
 export type RuntimeConfig = z.infer<typeof RuntimeConfigSchema>;
@@ -37,6 +40,9 @@ function readConfig(env: NodeJS.ProcessEnv): RuntimeConfig {
   const modelGatewayApiKey = env.MODEL_GATEWAY_API_KEY?.trim() || undefined;
   const modelGatewayModel = env.MODEL_GATEWAY_MODEL?.trim() || "gemini-2.5-flash";
   const modelGatewayRateLimitPerMinute = Number(env.MODEL_GATEWAY_RATE_LIMIT_PER_MINUTE ?? 60);
+  const resendApiKey = env.RESEND_API_KEY?.trim() || undefined;
+  const authEmailFrom = env.AUTH_EMAIL_FROM?.trim() || undefined;
+  const webUrl = (env.MARK_WEB_URL?.trim() || corsOrigins[0] || "http://localhost:5173").replace(/\/$/, "");
 
   const config = RuntimeConfigSchema.parse({
     nodeEnv,
@@ -50,6 +56,9 @@ function readConfig(env: NodeJS.ProcessEnv): RuntimeConfig {
     modelGatewayApiKey,
     modelGatewayModel,
     modelGatewayRateLimitPerMinute,
+    resendApiKey,
+    authEmailFrom,
+    webUrl,
   });
 
   const errors: string[] = [];
@@ -75,6 +84,15 @@ function readConfig(env: NodeJS.ProcessEnv): RuntimeConfig {
   }
   if (config.modelGatewayProvider !== "mock" && !config.modelGatewayApiKey) {
     errors.push("MODEL_GATEWAY_API_KEY is required when MODEL_GATEWAY_PROVIDER is not mock");
+  }
+  if (Boolean(config.resendApiKey) !== Boolean(config.authEmailFrom)) {
+    errors.push("RESEND_API_KEY and AUTH_EMAIL_FROM must be configured together");
+  }
+  if (config.nodeEnv === "production" && config.resendApiKey && !config.webUrl.startsWith("https://")) {
+    errors.push("MARK_WEB_URL must use HTTPS when password reset email is enabled in production");
+  }
+  if (config.nodeEnv === "production" && config.resendApiKey && !env.MARK_WEB_URL?.trim()) {
+    errors.push("MARK_WEB_URL must be explicitly set when password reset email is enabled in production");
   }
   if (config.corsOrigins.includes("*")) {
     errors.push("MARK_CORS_ORIGINS must not contain a wildcard origin when credentials are enabled");

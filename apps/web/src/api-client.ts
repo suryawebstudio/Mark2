@@ -77,7 +77,13 @@ class MarkApiClient {
       throw new ApiError(error instanceof Error ? error.message : "Could not reach the Mark API", 0);
     }
 
-    const noRefresh = ["/v1/auth/login", "/v1/auth/register", "/v1/auth/refresh"];
+    const noRefresh = [
+      "/v1/auth/login",
+      "/v1/auth/register",
+      "/v1/auth/refresh",
+      "/v1/auth/forgot-password",
+      "/v1/auth/reset-password",
+    ];
     if (response.status === 401 && retry && !noRefresh.includes(path)) {
       const refreshed = await this.refresh();
       if (refreshed) return this.request<T>(path, init, false);

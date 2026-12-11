@@ -24,6 +24,9 @@ This document covers production deployment, configuration, backup, and operation
 | `MODEL_GATEWAY_MODEL` | No | `gemini-2.5-flash` | Gemini model name used for conversation replies |
 | `MODEL_GATEWAY_API_KEY` | Gemini | — | Gemini API key; store as a Render secret and never expose it to the browser |
 | `MODEL_GATEWAY_RATE_LIMIT_PER_MINUTE` | No | `60` | Model gateway requests per minute per account |
+| `RESEND_API_KEY` | Password reset | — | Resend API key; without it the forgot-password endpoint is disabled |
+| `AUTH_EMAIL_FROM` | Password reset | — | Verified sender address used for password-reset messages |
+| `MARK_WEB_URL` | Password reset | — | Public frontend origin for reset links; set to `https://mark.suryawebstudio.in` in production |
 | `AUDIT_MAX_EVENTS` | No | `10000` | Max in-memory audit events |
 | `OBSERVABILITY_MAX_POINTS` | No | `10000` | Max in-memory metrics |
 | `OBSERVABILITY_MAX_LOGS` | No | `10000` | Max in-memory log entries |
@@ -39,6 +42,7 @@ When `NODE_ENV=production`:
 - `/health/live` reports process liveness only. `/health/ready` verifies PostgreSQL and Redis and returns HTTP 503 until both are reachable.
 - SIGTERM and SIGINT stop accepting new HTTP connections, drain existing connections, and close Redis/PostgreSQL pools.
 - Startup fails fast when a non-`mock` model provider has no API key.
+- Password-reset email is available only when both `RESEND_API_KEY` and `AUTH_EMAIL_FROM` are set. Production also requires `MARK_WEB_URL` to be explicitly set to an HTTPS frontend URL.
 - All cookies are `Secure`, `HttpOnly`, `SameSite=Strict`
 - CSRF tokens are required on all state-changing requests
 - Session tokens have shorter TTL
@@ -73,6 +77,7 @@ Migrations are in `packages/database/migrations/` and must be applied in order:
 012_approval_binding_columns.sql
 013_routine_schedules.sql
 014_connected_device_lock_causes.sql
+015_password_reset_tokens.sql
 ```
 
 ### Redis

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import Waves from "./components/reactbits/Waves.tsx";
 import { markApi } from "./api-client.ts";
+import PasswordResetScreen, { hasPasswordResetLink } from "./PasswordResetScreen.tsx";
 
 type Section = "Assistant" | "Tasks" | "Capabilities" | "Integrations" | "Knowledge" | "Analytics" | "Approvals" | "Routines" | "Handoff" | "Devices" | "Security" | "Observability";
 type Session = { userId: string; accountId?: string; deviceId: string; expiresAt: string; csrfToken?: string };
@@ -36,10 +37,11 @@ const deviceKey = (email: string) => `mark2.device.${email.trim().toLowerCase()}
 const formatDate = (value?: string) => value ? new Date(value).toLocaleString() : "—";
 const idempotencyKey = () => crypto.randomUUID();
 
-function AuthScreen({ onAuthenticated }: { onAuthenticated: (session: Session) => void }) {
+function AuthScreen({ onAuthenticated, onForgotPassword }: { onAuthenticated: (session: Session) => void; onForgotPassword: () => void }) {
   const [mode, setMode] = useState<"login" | "register">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [deviceId, setDeviceId] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -88,7 +90,8 @@ function AuthScreen({ onAuthenticated }: { onAuthenticated: (session: Session) =
         <label htmlFor="auth-email">Email</label>
         <input id="auth-email" type="email" autoComplete="email" required value={email} onChange={e => setEmail(e.target.value)} placeholder="you@example.com" />
         <label htmlFor="auth-password">Password</label>
-        <input id="auth-password" type="password" autoComplete={mode === "login" ? "current-password" : "new-password"} minLength={8} required value={password} onChange={e => setPassword(e.target.value)} placeholder="At least 8 characters" />
+        <div className="auth-password-field"><input id="auth-password" type={showPassword ? "text" : "password"} autoComplete={mode === "login" ? "current-password" : "new-password"} minLength={8} maxLength={128} required value={password} onChange={e => setPassword(e.target.value)} placeholder="At least 8 characters" /><button className="auth-password-toggle" type="button" aria-label={showPassword ? "Hide password" : "Show password"} aria-pressed={showPassword} onClick={() => setShowPassword(value => !value)}>{showPassword ? "Hide" : "Show"}</button></div>
+        {mode === "login" && <button className="auth-secondary" type="button" onClick={onForgotPassword}>Forgot password?</button>}
         {mode === "login" && <>
           <label htmlFor="auth-device">Trusted device ID <span className="optional-label">optional if remembered</span></label>
           <input id="auth-device" type="text" autoComplete="off" value={deviceId} onChange={e => setDeviceId(e.target.value)} placeholder="Saved on this browser after registration" />
@@ -107,6 +110,7 @@ export default function Mark2App() {
   const [section, setSection] = useState<Section>("Assistant");
   const [mobileNav, setMobileNav] = useState(false);
   const [session, setSession] = useState<Session | null>(null);
+  const [passwordResetMode, setPasswordResetMode] = useState<"forgot" | "reset" | null>(() => hasPasswordResetLink() ? "reset" : null);
   const [checkingSession, setCheckingSession] = useState(true);
   const [apiState, setApiState] = useState<"checking" | "ready" | "offline">("checking");
   const [data, setData] = useState<WorkspaceData>(EMPTY_DATA);
@@ -343,8 +347,13 @@ export default function Mark2App() {
     }
   }
 
+  if (passwordResetMode) return <PasswordResetScreen
+    initialMode={passwordResetMode}
+    onCancel={() => setPasswordResetMode(null)}
+    onComplete={() => { markApi.clearAuth(); setSession(null); setData(EMPTY_DATA); setPasswordResetMode(null); }}
+  />;
   if (checkingSession) return <div className="boot-screen"><span className="brand-wordmark">MARK</span><p>Restoring your secure session…</p></div>;
-  if (!session) return <AuthScreen onAuthenticated={active => { setSession(active); setApiState("ready"); }} />;
+  if (!session) return <AuthScreen onAuthenticated={active => { setSession(active); setApiState("ready"); }} onForgotPassword={() => setPasswordResetMode("forgot")} />;
 
   return <main className="app-shell">
     <aside className={`sidebar ${mobileNav ? "sidebar-open" : ""}`} aria-label="Main navigation">
