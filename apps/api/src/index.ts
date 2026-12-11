@@ -423,7 +423,11 @@ function interpret(request: InterpretRequest) {
     verification?: string;
   }> = [];
 
-  if (text.includes("calendar") || text.includes("schedule")) {
+  if (text.includes("knowledge base") || text.includes("saved documents") || text.includes("saved notes")) {
+    intent = "knowledge_query";
+    goal = "Search the user's knowledge base";
+    planSteps.push({ action: "Search saved knowledge", risk: "read", expectedResult: "Relevant saved passages" });
+  } else if (text.includes("calendar") || text.includes("schedule")) {
     intent = "calendar_query";
     goal = "Read the user's calendar";
     tools = ["get_calendar"];
@@ -1086,6 +1090,19 @@ export function createApp() {
           stepResults.push({ step: out.step, result: out.result });
         } catch (err: any) {
           stepResults.push({ error: err.message });
+        }
+      }
+      if (interpretation.intent === "knowledge_query") {
+        try {
+          const results = await defaultKnowledge.retrieve({
+            userId: ctx.userId,
+            accountId,
+            query: text,
+            limit: 5,
+          });
+          stepResults.push({ knowledgeResults: results });
+        } catch (err: any) {
+          stepResults.push({ knowledgeError: err.message });
         }
       }
 
