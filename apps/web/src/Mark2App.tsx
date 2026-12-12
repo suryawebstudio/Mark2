@@ -81,7 +81,7 @@ function AuthScreen({ onAuthenticated, onForgotPassword }: { onAuthenticated: (s
 
   return <main className="auth-page">
     <div className="auth-waves" aria-hidden="true"><Waves lineColor="#dadeda" accentColor="#fff" backgroundColor="transparent" spacing={9} lineWidth={0.65} amplitude={26} scale={0.8} twist={0.7} speed={0.35} variation={4} mouseInteraction={false} clickRipple={false} intro={false} fade={0.65} opacity={0.34} className="hero-waves" /></div>
-    <a className="auth-brand" href="#"><span>MARK</span><small>PERSONAL OS</small></a>
+    <a className="auth-brand" href="/"><span>MARK</span><small>PERSONAL OS</small></a>
     <section className="auth-card">
       <div className="eyebrow"><span className="eyebrow-line" /> PRIVATE WORKSPACE <span className="eyebrow-line" /></div>
       <h1>{mode === "login" ? "Welcome back" : "Create your workspace"}<span className="title-period">.</span></h1>
