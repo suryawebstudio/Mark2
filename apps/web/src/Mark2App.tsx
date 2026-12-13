@@ -3,6 +3,7 @@ import type { FormEvent, ReactNode } from "react";
 import Waves from "./components/reactbits/Waves.tsx";
 import { markApi } from "./api-client.ts";
 import PasswordResetScreen, { hasPasswordResetLink } from "./PasswordResetScreen.tsx";
+import "./voice-chat.css";
 
 type Section = "Assistant" | "Tasks" | "Capabilities" | "Integrations" | "Knowledge" | "Analytics" | "Approvals" | "Routines" | "Handoff" | "Devices" | "Security" | "Observability";
 type Session = { userId: string; accountId?: string; deviceId: string; expiresAt: string; csrfToken?: string };
@@ -12,6 +13,24 @@ type WorkspaceData = {
   tasks: any[]; capabilities: any[]; tools: any[]; integrations: any[]; documents: any[];
   metrics: any[]; routines: any[]; approvals: any[]; handoffs: any[]; security: any[];
   connectedDevices: any[]; authDevices: any[]; health: any[]; alerts: any[];
+};
+type BrowserSpeechResult = { isFinal: boolean; 0?: { transcript: string } };
+type BrowserSpeechRecognition = {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onstart: (() => void) | null;
+  onresult: ((event: { results: ArrayLike<BrowserSpeechResult> }) => void) | null;
+  onerror: ((event: { error: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+};
+type BrowserSpeechRecognitionConstructor = new () => BrowserSpeechRecognition;
+type SpeechWindow = Window & {
+  SpeechRecognition?: BrowserSpeechRecognitionConstructor;
+  webkitSpeechRecognition?: BrowserSpeechRecognitionConstructor;
 };
 
 const EMPTY_DATA: WorkspaceData = {
@@ -116,6 +135,9 @@ export default function Mark2App() {
   const [data, setData] = useState<WorkspaceData>(EMPTY_DATA);
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState("");
+  const [voiceReplies, setVoiceReplies] = useState(false);
+  const [voiceInputState, setVoiceInputState] = useState<"idle" | "starting" | "listening" | "stopping">("idle");
+  const [voiceStatus, setVoiceStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [currentTask, setCurrentTask] = useState<any>(null);
@@ -129,6 +151,140 @@ export default function Mark2App() {
   const [integrationProvider, setIntegrationProvider] = useState("email");
   const messageEndRef = useRef<HTMLDivElement>(null);
   const conversationIdRef = useRef<string | undefined>(undefined);
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const voiceRepliesRef = useRef(false);
+  const speechOutputAvailable = typeof window !== "undefined" && typeof window.speechSynthesis !== "undefined" && typeof SpeechSynthesisUtterance !== "undefined";
+
+  function cancelVoiceInput() {
+    const recognition = recognitionRef.current;
+    if (recognition) {
+      recognition.onstart = null;
+      recognition.onresult = null;
+      recognition.onerror = null;
+      recognition.onend = null;
+      try { recognition.abort(); } catch { /* The browser may already have stopped listening. */ }
+    }
+    recognitionRef.current = null;
+    setVoiceInputState("idle");
+    setVoiceStatus("");
+  }
+
+  function startVoiceInput() {
+    if (!window.isSecureContext) {
+      setVoiceStatus("Microphone access requires a secure HTTPS connection.");
+      return;
+    }
+    const speechWindow = window as SpeechWindow;
+    const Recognition = speechWindow.SpeechRecognition || speechWindow.webkitSpeechRecognition;
+    if (!Recognition) {
+      setVoiceStatus("Voice input is unavailable in this browser. You can still type your message.");
+      return;
+    }
+    if (speechOutputAvailable) window.speechSynthesis.cancel();
+    let finalTranscript = "";
+    let latestTranscript = "";
+    let recognitionError = "";
+    try {
+      const recognition = new Recognition();
+      recognition.lang = navigator.language || "en-US";
+      recognition.continuous = false;
+      recognition.interimResults = true;
+      recognition.onstart = () => {
+        setVoiceInputState("listening");
+        setVoiceStatus("Listening… speak now, then tap Stop.");
+      };
+      recognition.onresult = event => {
+        const finalParts: string[] = [];
+        const interimParts: string[] = [];
+        for (let index = 0; index < event.results.length; index += 1) {
+          const result = event.results[index];
+          const transcript = result?.[0]?.transcript?.trim();
+          if (!transcript) continue;
+          (result.isFinal ? finalParts : interimParts).push(transcript);
+        }
+        finalTranscript = finalParts.join(" ").trim();
+        latestTranscript = [...finalParts, ...interimParts].join(" ").trim();
+        setVoiceStatus("Listening…");
+      };
+      recognition.onerror = event => {
+        const messages: Record<string, string> = {
+          "not-allowed": "Microphone access is blocked. Allow it in browser settings and try again.",
+          "service-not-allowed": "Browser speech recognition is blocked for this site.",
+          "audio-capture": "No microphone is available.",
+          network: "The browser speech service is unavailable. Try again later.",
+          "no-speech": "No speech detected. Tap Talk to try again.",
+          aborted: "Voice input was cancelled.",
+        };
+        recognitionError = messages[event.error] || "Voice input stopped unexpectedly. Try again.";
+        setVoiceStatus(recognitionError);
+      };
+      recognition.onend = () => {
+        if (recognitionRef.current === recognition) recognitionRef.current = null;
+        setVoiceInputState("idle");
+        const transcript = (finalTranscript || latestTranscript).trim();
+        if (transcript) {
+          setDraft(current => current.trim() ? `${current.trim()} ${transcript}` : transcript);
+          setVoiceStatus("Transcript ready. Review it, then send.");
+        } else if (recognitionError) {
+          setVoiceStatus(recognitionError);
+        } else {
+          setVoiceStatus("No speech detected. Tap Talk to try again.");
+        }
+      };
+      recognitionRef.current = recognition;
+      setVoiceInputState("starting");
+      setVoiceStatus("Requesting microphone access…");
+      recognition.start();
+    } catch {
+      recognitionRef.current = null;
+      setVoiceInputState("idle");
+      setVoiceStatus("Voice input couldn't start. Check microphone access and try again.");
+    }
+  }
+
+  function toggleVoiceInput() {
+    if (voiceInputState !== "idle") {
+      if (recognitionRef.current) {
+        setVoiceInputState("stopping");
+        setVoiceStatus("Finishing voice input…");
+        try { recognitionRef.current.stop(); } catch {
+          try { recognitionRef.current.abort(); } catch { /* The browser may already have stopped listening. */ }
+          recognitionRef.current = null;
+          setVoiceInputState("idle");
+          setVoiceStatus("Voice input couldn't stop cleanly. Tap Talk to try again.");
+        }
+      }
+      return;
+    }
+    startVoiceInput();
+  }
+
+  function toggleVoiceReplies() {
+    if (!speechOutputAvailable) {
+      setVoiceStatus("Spoken replies are unavailable in this browser.");
+      return;
+    }
+    const next = !voiceRepliesRef.current;
+    voiceRepliesRef.current = next;
+    setVoiceReplies(next);
+    if (next) {
+      setVoiceStatus("New Mark replies will be read aloud.");
+    } else {
+      window.speechSynthesis.cancel();
+      setVoiceStatus("Spoken replies are off.");
+    }
+  }
+
+  function speakAssistantReply(text: string) {
+    if (!voiceRepliesRef.current || !speechOutputAvailable) return;
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = navigator.language || "en-US";
+    utterance.onstart = () => setVoiceStatus("Mark is speaking…");
+    utterance.onend = () => setVoiceStatus("Voice reply finished.");
+    utterance.onerror = () => setVoiceStatus("Voice playback stopped. The written reply is still available.");
+    window.speechSynthesis.speak(utterance);
+  }
 
   const loadWorkspace = useCallback(async (activeSession: Session) => {
     const endpointList: Array<[keyof WorkspaceData, string]> = [
@@ -189,7 +345,30 @@ export default function Mark2App() {
     if (node?.parentElement) node.parentElement.scrollTop = node.parentElement.scrollHeight;
   }, [messages, busy]);
 
+  useEffect(() => {
+    if (session && section === "Assistant") return;
+    cancelVoiceInput();
+    if (speechOutputAvailable) window.speechSynthesis.cancel();
+    if (!session) { voiceRepliesRef.current = false; setVoiceReplies(false); }
+  }, [session, section]);
+
+  useEffect(() => () => {
+    const recognition = recognitionRef.current;
+    if (recognition) {
+      recognition.onstart = null;
+      recognition.onresult = null;
+      recognition.onerror = null;
+      recognition.onend = null;
+      try { recognition.abort(); } catch { /* The browser may already have stopped listening. */ }
+    }
+    if (typeof window !== "undefined" && typeof window.speechSynthesis !== "undefined") window.speechSynthesis.cancel();
+  }, []);
+
   async function logout() {
+    cancelVoiceInput();
+    if (speechOutputAvailable) window.speechSynthesis.cancel();
+    voiceRepliesRef.current = false;
+    setVoiceReplies(false);
     try { await markApi.request("/v1/auth/logout", { method: "POST", body: JSON.stringify({ refreshToken: markApi.refreshForLogout() }) }); } catch { /* Clear local state even if the API is unreachable. */ }
     markApi.clearAuth();
     setSession(null); setData(EMPTY_DATA); setMessages([]); setCurrentTask(null); setConfirmation(null);
@@ -201,7 +380,7 @@ export default function Mark2App() {
     if (!value || !session || busy) return;
     const userMessage: Message = { id: crypto.randomUUID(), role: "user", content: value, createdAt: new Date().toISOString() };
     setMessages(previous => [...previous, userMessage]);
-    setDraft(""); setBusy(true); setNotice("");
+    setDraft(""); setBusy(true); setNotice(""); setVoiceStatus("");
     try {
       const result = await markApi.request<any>("/v1/conversation", {
         method: "POST", body: JSON.stringify({ text: value, conversationId: conversationIdRef.current }),
@@ -211,6 +390,7 @@ export default function Mark2App() {
       if (result.confirmationCard) setConfirmation(result.confirmationCard);
       const answer = result.assistantMessage || "The request was received, but the API returned no assistant message.";
       setMessages(previous => [...previous, { id: crypto.randomUUID(), role: "assistant", content: answer, createdAt: new Date().toISOString() }]);
+      speakAssistantReply(answer);
       if (result.stepResults?.length) setNotice(`Task updated · ${result.stepResults.length} execution result${result.stepResults.length === 1 ? "" : "s"}`);
       await loadWorkspace(session);
     } catch (err) { setNotice(err instanceof Error ? err.message : "Message could not be sent"); }
@@ -317,9 +497,18 @@ export default function Mark2App() {
         </div>
         {confirmation && <div className="confirmation-strip"><div><strong>Confirmation required</strong><span>{confirmation.action || currentTask?.goal || "A consequential action is waiting for your approval."} · {confirmation.consequence || confirmation.risk || "Review before continuing."}</span></div><button className="button-light" onClick={() => confirmTask(currentTask)} disabled={busy}>Confirm action</button><button className="button-quiet" onClick={() => cancelTask(currentTask)} disabled={busy}>Deny</button></div>}
         {notice && <div className="inline-notice" role="status">{notice}<button onClick={() => setNotice("")} aria-label="Dismiss message">×</button></div>}
-        <form className="composer-wrap app-composer" onSubmit={event => { event.preventDefault(); void sendMessage(); }}>
-          <label className="sr-only" htmlFor="message-composer">Message Mark</label><textarea id="message-composer" value={draft} onChange={event => setDraft(event.target.value)} placeholder="Ask Mark anything…" rows={2} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void sendMessage(); } }} />
-          <div className="composer-tools"><span className="composer-hint">↵ to send <span>·</span> shift + ↵ for a new line</span><button className="send-button" aria-label="Send message" disabled={busy || !draft.trim()}>{busy ? "…" : "↑"}</button></div>
+        <form className="composer-wrap app-composer" onSubmit={event => { event.preventDefault(); if (voiceInputState === "idle") void sendMessage(); }}>
+          <label className="sr-only" htmlFor="message-composer">Message Mark</label><textarea id="message-composer" value={draft} onChange={event => setDraft(event.target.value)} placeholder="Ask Mark anything…" rows={2} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); if (voiceInputState === "idle") void sendMessage(); } }} />
+          <div className="composer-tools">
+            <span className="composer-hint voice-hint">↵ to send <span>·</span> shift + ↵ for a new line</span>
+            <div className="voice-composer-actions">
+              <button type="button" className={`voice-reply-toggle ${voiceReplies ? "is-on" : ""}`} aria-pressed={voiceReplies} disabled={!speechOutputAvailable} title={speechOutputAvailable ? "Read Mark's new replies aloud" : "Spoken replies are unavailable in this browser"} onClick={toggleVoiceReplies}>Read replies · {speechOutputAvailable ? (voiceReplies ? "On" : "Off") : "Unavailable"}</button>
+              <button type="button" className={`voice-input-button ${voiceInputState === "listening" ? "is-listening" : ""}`} aria-label={voiceInputState === "idle" ? "Speak a message" : "Stop listening"} aria-pressed={voiceInputState !== "idle"} disabled={busy && voiceInputState === "idle"} onClick={toggleVoiceInput}>{voiceInputState === "idle" ? "Talk" : voiceInputState === "starting" ? "Starting…" : voiceInputState === "stopping" ? "Finishing…" : "Stop"}</button>
+              <button className="send-button" aria-label="Send message" disabled={busy || !draft.trim() || voiceInputState !== "idle"}>{busy ? "…" : "↑"}</button>
+            </div>
+          </div>
+          {voiceStatus && <div className="voice-status" role="status" aria-live="polite">{voiceStatus}</div>}
+          <p className="voice-privacy-note">Voice recognition is browser-provided; audio may be processed by your browser’s speech service.</p>
         </form>
       </div>;
       case "Tasks": return <Page title="Tasks" subtitle="Review plans, run steps, and stop work in progress.">

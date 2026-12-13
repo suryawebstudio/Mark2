@@ -1,0 +1,96 @@
+.app-composer .voice-composer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.app-composer .voice-reply-toggle,
+.app-composer .voice-input-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: transparent;
+  color: #9da39b;
+  font: 9px 'DM Mono', monospace;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background .15s ease, color .15s ease, border-color .15s ease;
+}
+
+.app-composer .voice-reply-toggle:hover,
+.app-composer .voice-input-button:hover {
+  border-color: rgba(255,255,255,.28);
+  color: #e5e8e3;
+}
+
+.app-composer .voice-reply-toggle:disabled,
+.app-composer .voice-input-button:disabled {
+  opacity: .48;
+  cursor: not-allowed;
+}
+
+.app-composer .voice-reply-toggle:focus-visible,
+.app-composer .voice-input-button:focus-visible,
+.app-composer .send-button:focus-visible {
+  outline: 2px solid #dfe3de;
+  outline-offset: 2px;
+}
+
+.app-composer .voice-reply-toggle.is-on {
+  border-color: rgba(228,232,226,.34);
+  background: rgba(228,232,226,.07);
+  color: #e0e4dd;
+}
+
+.app-composer .voice-input-button.is-listening {
+  border-color: rgba(228,232,226,.52);
+  background: rgba(228,232,226,.12);
+  color: #f0f2ee;
+}
+
+.app-composer .voice-status {
+  margin: 7px 0 0;
+  color: #b8beb5;
+  font: 9px 'DM Mono', monospace;
+  letter-spacing: .02em;
+  line-height: 1.5;
+}
+
+.app-composer .voice-privacy-note {
+  margin: 5px 0 0;
+  color: #727870;
+  font: 8px 'DM Mono', monospace;
+  line-height: 1.45;
+}
+
+.app-composer .send-button {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+@media (max-width: 520px) {
+  .app-composer .voice-hint {
+    display: none;
+  }
+
+  .app-composer .voice-composer-actions {
+    gap: 5px;
+  }
+
+  .app-composer .voice-reply-toggle,
+  .app-composer .voice-input-button {
+    padding: 0 8px;
+    font-size: 8px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-composer .voice-reply-toggle,
+  .app-composer .voice-input-button {
+    transition: none;
+  }
+}
