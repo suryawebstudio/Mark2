@@ -23,6 +23,7 @@ import { defaultEmergencyStop } from "../../orchestrator/src/index.ts";
 import { defaultSideEffectPipeline } from "../../side-effects/src/index.ts";
 import { defaultObservability } from "../../observability/src/index.ts";
 import { defaultCache } from "../../cache/src/index.ts";
+import { createApp } from "../../../apps/api/src/index.ts";
 import { z } from "zod";
 import {
   parseUserId, parseDeviceId, parseAccountId, parseTaskId, parseToolId,
@@ -262,6 +263,14 @@ async function runAuthSuite(): Promise<TestSuiteResult> {
         const aDevices = (await defaultAuth.listDevices(regA.user.id)).map((d) => d.id);
         const bDevices = (await defaultAuth.listDevices(regB.user.id)).map((d) => d.id);
         assert(!aDevices.some((d) => bDevices.includes(d)), "no shared devices");
+      }),
+
+      test("pairing code is a 6-digit non-deterministic CSPRNG code", async () => {
+        const reg = await defaultAuth.register({ email: "pair@example.com", password: "Password123!" });
+        const first = await defaultAuth.registerDevice({ userId: reg.user.id, accountId: reg.user.accountId, platform: "web" });
+        const second = await defaultAuth.registerDevice({ userId: reg.user.id, accountId: reg.user.accountId, platform: "web" });
+        assert(/^\d{6}$/.test(first.pairingCode ?? ""), "pairing code is 6 digits");
+        assert(first.pairingCode !== second.pairingCode, "pairing codes are non-deterministic");
       }),
     ],
   });
@@ -1158,6 +1167,7 @@ async function runVisionSuite(): Promise<TestSuiteResult> {
       test("record sensor reading with breach", async () => {
         const reading = await defaultVision.recordSensorReading({
           deviceId: "dev_s" as any,
+          userId: UUID1 as any,
           sensorType: "smoke",
           value: "high",
           thresholdBreach: true,
@@ -1690,18 +1700,20 @@ async function runPhase15TenantIsolationSuite(): Promise<TestSuiteResult> {
         const acctB = "acct-vision-b" as any;
         await defaultVision.recordSensorReading({
           deviceId: "dev_v_a" as any,
+          userId: (globalThis as any).__mark_p15_user_id,
           accountId: acctA,
           sensorType: "motion",
           value: "detected",
         });
         await defaultVision.recordSensorReading({
           deviceId: "dev_v_b" as any,
+          userId: (globalThis as any).__mark_p15_user_id,
           accountId: acctB,
           sensorType: "smoke",
           value: "high",
         });
-        const readingsA = await defaultVision.listSensorReadings("dev_v_a" as any, acctA);
-        const readingsB = await defaultVision.listSensorReadings("dev_v_b" as any, acctB);
+        const readingsA = await defaultVision.listSensorReadings("dev_v_a" as any, acctA, (globalThis as any).__mark_p15_user_id);
+        const readingsB = await defaultVision.listSensorReadings("dev_v_b" as any, acctB, (globalThis as any).__mark_p15_user_id);
         assert(readingsA.length === 1, "vision account A sees only its reading");
         assert(readingsB.length === 1, "vision account B sees only its reading");
       }),
@@ -2346,6 +2358,21 @@ async function runAdversarialSuite(): Promise<TestSuiteResult> {
         }, "cross-user device command rejected");
       }),
 
+      test("IDOR: user cannot read another user's vision sensor readings", async () => {
+        await defaultVision.recordSensorReading({
+          deviceId: "dev-idor-vision" as any,
+          userId: UUID1 as any,
+          accountId: undefined,
+          sensorType: "motion",
+          value: "detected",
+        });
+        // A different user (no account binding here) must not see the reading.
+        const readings = await defaultVision.listSensorReadings("dev-idor-vision" as any, undefined, UUID2 as any);
+        assert(readings.length === 0, "cross-user sensor reading rejected");
+        const owner = await defaultVision.listSensorReadings("dev-idor-vision" as any, undefined, UUID1 as any);
+        assert(owner.length >= 1, "owner can read own sensor reading");
+      }),
+
       test("approval replay attack is prevented by atomic consume", async () => {
         const actionId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
         await defaultApprovals.createAsync({
@@ -2504,6 +2531,123 @@ async function runAdversarialSuite(): Promise<TestSuiteResult> {
   });
 }
 
+async function runApiSecuritySuite(): Promise<TestSuiteResult> {
+  return runSuite({
+    name: "api-security (regression: refresh token, metrics auth, headers, oauth redirect)",
+    tests: [
+      test("V2: refresh token is set as an HttpOnly cookie and not returned in JSON body", async () => {
+        const app = createApp();
+        const server = app.listen(0);
+        const addr = server.address() as { port: number };
+        const base = `http://127.0.0.1:${addr.port}`;
+        try {
+          const res = await fetch(`${base}/v1/auth/register`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ email: "sec2@example.com", password: "Password123!" }),
+          });
+          assert(res.status === 200, `register status ${res.status}`);
+          const body = await res.json();
+          assert(body.refreshToken === undefined, "refreshToken must not be in JSON body");
+          const cookies = res.headers.getSetCookie ? res.headers.getSetCookie() : [];
+          const refreshCookie = cookies.find((c) => c.startsWith("refresh_token="));
+          assert(!!refreshCookie, "refresh_token cookie must be set");
+          assert(refreshCookie!.includes("HttpOnly"), "refresh_token cookie must be HttpOnly");
+        } finally {
+          server.close();
+        }
+      }),
+
+      test("V3: /metrics requires an authenticated session", async () => {
+        const app = createApp();
+        const server = app.listen(0);
+        const addr = server.address() as { port: number };
+        const base = `http://127.0.0.1:${addr.port}`;
+        try {
+          const unauth = await fetch(`${base}/metrics`);
+          assert(unauth.status === 401, `/metrics must reject unauthenticated requests, got ${unauth.status}`);
+          const reg = await fetch(`${base}/v1/auth/register`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ email: "sec3@example.com", password: "Password123!" }),
+          });
+          assert(reg.status === 200, `register status ${reg.status}`);
+          const cookies = reg.headers.getSetCookie ? reg.headers.getSetCookie() : [];
+          const authed = await fetch(`${base}/metrics`, {
+            headers: { Cookie: cookies.join("; ") },
+          });
+          assert(authed.status === 200, `/metrics must allow authenticated requests, got ${authed.status}`);
+        } finally {
+          server.close();
+        }
+      }),
+
+      test("V5: security headers are present on every response", async () => {
+        const app = createApp();
+        const server = app.listen(0);
+        const addr = server.address() as { port: number };
+        const base = `http://127.0.0.1:${addr.port}`;
+        try {
+          const res = await fetch(`${base}/health/live`);
+          assert(res.status === 200, "health status");
+          assert(res.headers.get("x-frame-options") === "DENY", "X-Frame-Options DENY");
+          assert(res.headers.get("x-content-type-options") === "nosniff", "X-Content-Type-Options nosniff");
+          assert(!!res.headers.get("content-security-policy"), "Content-Security-Policy present");
+        } finally {
+          server.close();
+        }
+      }),
+
+      test("V6: OAuth redirect_uri is validated against the configured web origin", async () => {
+        const app = createApp();
+        const server = app.listen(0);
+        const addr = server.address() as { port: number };
+        const base = `http://127.0.0.1:${addr.port}`;
+        try {
+          const reg = await fetch(`${base}/v1/auth/register`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ email: "sec6@example.com", password: "Password123!" }),
+          });
+          assert(reg.status === 200, `register status ${reg.status}`);
+          const cookies = reg.headers.getSetCookie ? reg.headers.getSetCookie() : [];
+          const cookieHeader = cookies.join("; ");
+          const csrfMatch = cookieHeader.match(/csrf_token=([^;]+)/);
+          const csrf = csrfMatch ? csrfMatch[1] : "";
+
+          const originAttack = await fetch(`${base}/v1/integrations/connect`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Origin: "https://evil.example.com",
+              "X-CSRF-Token": csrf,
+              Cookie: cookieHeader,
+            },
+            body: JSON.stringify({ provider: "email" }),
+          });
+          assert(originAttack.status === 200, `connect status ${originAttack.status}`);
+          const attackBody = await originAttack.json();
+          const attackUrl = (attackBody as any)?.authUrl ?? "";
+          assert(!attackUrl.includes("evil.example.com"), "Origin must not be reflected into redirect_uri");
+
+          const redirectAttack = await fetch(`${base}/v1/integrations/connect`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-CSRF-Token": csrf,
+              Cookie: cookieHeader,
+            },
+            body: JSON.stringify({ provider: "email", redirectUri: "https://evil.example.com/callback" }),
+          });
+          assert(redirectAttack.status === 400, `external redirect_uri must be rejected, got ${redirectAttack.status}`);
+        } finally {
+          server.close();
+        }
+      }),
+    ],
+  });
+}
+
 async function main(): Promise<void> {
   const suites = await Promise.all([
     runAuthSuite(),
@@ -2528,6 +2672,7 @@ async function main(): Promise<void> {
     runPhase2Suite(),
     runPhase3Suite(),
     runAdversarialSuite(),
+    runApiSecuritySuite(),
   ]);
   for (const s of suites) defaultReporter.addSuite(s);
   const report = defaultReporter.report();

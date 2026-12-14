@@ -16,24 +16,20 @@ export class ApiError extends Error {
 
 class MarkApiClient {
   private csrfToken = "";
-  private refreshToken = sessionStorage.getItem(REFRESH_KEY) || "";
+  // The refresh token is transported in an HttpOnly cookie set by the API.
+  // It is intentionally not stored in sessionStorage or exposed to JS.
   onUnauthorized?: () => void;
 
   acceptAuth(tokens: AuthTokens) {
     if (tokens.csrfToken) this.csrfToken = tokens.csrfToken;
-    if (tokens.refreshToken) {
-      this.refreshToken = tokens.refreshToken;
-      sessionStorage.setItem(REFRESH_KEY, tokens.refreshToken);
-    }
   }
 
   refreshForLogout() {
-    return this.refreshToken;
+    return undefined;
   }
 
   clearAuth() {
     this.csrfToken = "";
-    this.refreshToken = "";
     sessionStorage.removeItem(REFRESH_KEY);
   }
 
@@ -42,13 +38,13 @@ class MarkApiClient {
   }
 
   private async refresh(): Promise<boolean> {
-    if (!this.refreshToken) return false;
+    // The refresh token is sent automatically via the HttpOnly cookie
+    // (credentials: "include"); the API rotates it and sets a new cookie.
     try {
       const response = await fetch(this.url("/v1/auth/refresh"), {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refreshToken: this.refreshToken }),
       });
       if (!response.ok) {
         this.clearAuth();
@@ -95,7 +91,6 @@ class MarkApiClient {
     if (
       response.status === 403 &&
       retry &&
-      this.refreshToken &&
       typeof payload === "object" &&
       payload &&
       "error" in payload &&

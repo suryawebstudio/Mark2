@@ -75,6 +75,9 @@ const COOKIE_OPTIONS = {
 
 const ACCESS_TOKEN_COOKIE = "access_token";
 const CSRF_TOKEN_COOKIE = "csrf_token";
+const REFRESH_TOKEN_COOKIE = "refresh_token";
+/** Refresh tokens rotate every 7 days; the HttpOnly cookie must live that long. */
+const REFRESH_TTL_SECONDS = 7 * 24 * 60 * 60;
 
 
 // ---------------------------------------------------------------------------
@@ -487,6 +490,10 @@ function getCsrfToken(req: express.Request): string | undefined {
   return undefined;
 }
 
+function getRefreshToken(req: express.Request): string | undefined {
+  return parseCookies(req)[REFRESH_TOKEN_COOKIE] || undefined;
+}
+
 function setCookie(res: express.Response, name: string, value: string, maxAgeSeconds?: number) {
   const attrs = [`${name}=${value}`, `Path=${COOKIE_OPTIONS.path}`, `HttpOnly`];
   if (COOKIE_OPTIONS.secure) attrs.push("Secure");
@@ -501,6 +508,23 @@ function clearCookie(res: express.Response, name: string) {
 
 function isStateChanging(req: express.Request): boolean {
   return ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"].includes(req.method);
+}
+
+// ---------------------------------------------------------------------------
+// Security headers (defense in depth)
+// Applied to every API response. The API serves JSON only, so CSP locks the
+// document down and the framing/content-type headers prevent clickjacking and
+// MIME sniffing.
+// ---------------------------------------------------------------------------
+
+function securityHeadersMiddleware(_req: express.Request, res: express.Response, next: express.NextFunction): void {
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  // The API is a JSON endpoint, not a document: allow no active content and
+  // disallow framing entirely.
+  res.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; sandbox;");
+  next();
 }
 
 // ---------------------------------------------------------------------------
@@ -738,6 +762,7 @@ export function createApp() {
   const app = express();
   app.use(requestObservabilityMiddleware());
   app.use(cors(corsOptions));
+  app.use(securityHeadersMiddleware);
   app.use(express.json());
 
   // Unauthenticated probes are intentionally separate from authenticated
@@ -758,7 +783,7 @@ export function createApp() {
       dependencies: { postgres: database, redis },
     });
   });
-  app.get("/metrics", (_req, res) => {
+  app.get("/metrics", requireAuth, (_req, res) => {
     res.type("text/plain; version=0.0.4").send(renderPrometheusMetrics());
   });
 
@@ -778,12 +803,12 @@ export function createApp() {
       });
       const maxAge = Math.floor((new Date(result.expiresAt).getTime() - Date.now()) / 1000);
       setCookie(res, ACCESS_TOKEN_COOKIE, result.accessToken, maxAge > 0 ? maxAge : 0);
+      setCookie(res, REFRESH_TOKEN_COOKIE, result.refreshToken, REFRESH_TTL_SECONDS);
       const csrf = crypto.randomUUID();
       setCookie(res, CSRF_TOKEN_COOKIE, csrf, maxAge > 0 ? maxAge : 0);
       return res.json({
         user: result.user,
         expiresAt: result.expiresAt,
-        refreshToken: result.refreshToken,
         csrfToken: csrf,
       });
     } catch (err: any) {
@@ -879,12 +904,12 @@ export function createApp() {
       });
       const maxAge = Math.floor((new Date(result.expiresAt).getTime() - Date.now()) / 1000);
       setCookie(res, ACCESS_TOKEN_COOKIE, result.accessToken, maxAge > 0 ? maxAge : 0);
+      setCookie(res, REFRESH_TOKEN_COOKIE, result.refreshToken, REFRESH_TTL_SECONDS);
       const csrf = crypto.randomUUID();
       setCookie(res, CSRF_TOKEN_COOKIE, csrf, maxAge > 0 ? maxAge : 0);
       return res.json({
         user: result.user,
         expiresAt: result.expiresAt,
-        refreshToken: result.refreshToken,
         csrfToken: csrf,
       });
     } catch (err: any) {
@@ -899,8 +924,17 @@ export function createApp() {
   app.post("/v1/auth/refresh", async (req, res) => {
     const body = parseBody(req, AuthRefreshSchema);
     if (!body) return res.status(400).json({ error: "Invalid request body" });
-    const { refreshToken } = body;
-    if (!refreshToken) return res.status(400).json({ error: "Missing refreshToken" });
+    // Rate-limit refresh attempts by IP to bound abuse of a stolen refresh token.
+    const ip = req.ip || req.socket.remoteAddress || "unknown";
+    const ipKey = createHash("sha256").update(ip).digest("hex");
+    const refreshLimit = await defaultCache.rateLimitHit(`auth-refresh:${ipKey}`, 900, 30);
+    if (refreshLimit.limited) {
+      return res.status(429).json({ error: "Too many refresh attempts. Try again later." });
+    }
+    // Prefer the HttpOnly refresh_token cookie; fall back to the body for
+    // non-browser clients that still transmit the token explicitly.
+    const refreshToken = getRefreshToken(req) || body.refreshToken;
+    if (!refreshToken) return res.status(400).json({ error: "Missing refresh token" });
     try {
       const result = await defaultAuth.refresh(refreshToken);
       if (!result) {
@@ -908,12 +942,12 @@ export function createApp() {
       }
       const maxAge = Math.floor((new Date(result.expiresAt).getTime() - Date.now()) / 1000);
       setCookie(res, ACCESS_TOKEN_COOKIE, result.accessToken, maxAge > 0 ? maxAge : 0);
+      setCookie(res, REFRESH_TOKEN_COOKIE, result.refreshToken, REFRESH_TTL_SECONDS);
       const csrf = crypto.randomUUID();
       setCookie(res, CSRF_TOKEN_COOKIE, csrf, maxAge > 0 ? maxAge : 0);
       return res.json({
         user: result.user,
         expiresAt: result.expiresAt,
-        refreshToken: result.refreshToken,
         csrfToken: csrf,
       });
     } catch (err: any) {
@@ -928,10 +962,11 @@ export function createApp() {
   app.post("/v1/auth/logout", requireAuth, async (req, res) => {
     const ctx = req.authContext!;
     await defaultAuth.revokeSession(ctx.session.id);
-    const refreshToken = typeof req.body?.refreshToken === "string" ? req.body.refreshToken : "";
+    const refreshToken = getRefreshToken(req);
     if (refreshToken) await defaultAuth.revokeRefreshToken(refreshToken);
     clearCookie(res, ACCESS_TOKEN_COOKIE);
     clearCookie(res, CSRF_TOKEN_COOKIE);
+    clearCookie(res, REFRESH_TOKEN_COOKIE);
     return res.json({ loggedOut: true });
   });
 
@@ -945,6 +980,7 @@ export function createApp() {
     await defaultAuth.revokeAllRefreshTokens(ctx.userId);
     clearCookie(res, ACCESS_TOKEN_COOKIE);
     clearCookie(res, CSRF_TOKEN_COOKIE);
+    clearCookie(res, REFRESH_TOKEN_COOKIE);
     return res.json({ loggedOut: true, sessionsRevoked: revoked });
   });
 
@@ -1246,6 +1282,18 @@ export function createApp() {
     const body = parseBody(req, IntegrationsConnectSchema);
     if (!body) return res.status(400).json({ error: "Invalid request body" });
     const { provider, redirectUri } = body;
+    const redirectUriResolved = redirectUri ?? `${runtimeConfig.webUrl}/auth/callback`;
+    // Validate the redirect URI is under the configured web origin to prevent
+    // open redirect / authorization-code leakage via a forged Origin header.
+    try {
+      const redirectUrl = new URL(redirectUriResolved);
+      const webUrl = new URL(runtimeConfig.webUrl);
+      if (redirectUrl.origin !== webUrl.origin) {
+        return res.status(400).json({ error: "Redirect URI must be under the configured web origin" });
+      }
+    } catch {
+      return res.status(400).json({ error: "Invalid redirect URI" });
+    }
     const client = await defaultIntegrations.create({
       userId: ctx.userId,
       accountId: ctx.accountId,
@@ -1254,7 +1302,7 @@ export function createApp() {
       scopes: ["read_only"],
       baseUrl: `https://api.${provider}.com`,
     });
-    const { authUrl, state, codeVerifier } = client.oauthStart(redirectUri ?? `${req.headers.origin ?? "http://localhost:5173"}/auth/callback`);
+    const { authUrl, state, codeVerifier } = client.oauthStart(redirectUriResolved);
     defaultIntegrations.setOAuthState(state, codeVerifier, ctx.userId, provider);
     res.json({ authUrl, state, provider });
   });
@@ -1936,6 +1984,7 @@ export function createApp() {
     try {
       const reading = await defaultVision.recordSensorReading({
         deviceId: parseDeviceId(deviceId),
+        userId: ctx.userId,
         accountId: ctx.accountId,
         sensorType,
         value,
@@ -1950,7 +1999,7 @@ export function createApp() {
 
   app.get("/v1/vision/sensors/:deviceId", requireAuth, async (_req, res) => {
     const ctx = _req.authContext!;
-    const readings = await defaultVision.listSensorReadings(parseDeviceId(_req.params.deviceId), ctx.accountId);
+    const readings = await defaultVision.listSensorReadings(parseDeviceId(_req.params.deviceId), ctx.accountId, ctx.userId);
     res.json({ readings });
   });
 

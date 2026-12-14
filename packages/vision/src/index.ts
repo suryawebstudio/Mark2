@@ -40,6 +40,7 @@ export type SecurityCheckMode = z.infer<typeof SecurityCheckModeSchema>;
 export const SensorReadingSchema = z.object({
   id: z.string().uuid(),
   deviceId: z.string().uuid(),
+  userId: z.string().uuid(), // ownership boundary — sensor readings are tied to the recording user
   accountId: z.string().uuid().optional(), // tenant boundary for isolation
   sensorType: z.string(), // door, motion, smoke, temperature, etc.
   value: z.unknown(),
@@ -120,11 +121,11 @@ export class VisionService {
   private async dbRecordSensorReading(reading: SensorReading): Promise<void> {
     if (!this.database) return;
     await this.database.query(
-      `INSERT INTO vision_sensor_readings (id, device_id, account_id, sensor_type,
+      `INSERT INTO vision_sensor_readings (id, device_id, user_id, account_id, sensor_type,
                value, unit, recorded_at, threshold_breach)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
       [
-        reading.id, reading.deviceId, reading.accountId ?? null, reading.sensorType,
+        reading.id, reading.deviceId, reading.userId, reading.accountId ?? null, reading.sensorType,
         JSON.stringify(reading.value), reading.unit ?? null, reading.recordedAt,
         reading.thresholdBreach,
       ],
@@ -191,19 +192,29 @@ export class VisionService {
     }));
   }
 
-  private async dbListSensorReadings(deviceId: string): Promise<SensorReading[]> {
+  private async dbListSensorReadings(deviceId: string, accountId?: AccountId, userId?: UserId): Promise<SensorReading[]> {
     if (!this.database) return [];
+    const params: unknown[] = [deviceId];
+    let paramIdx = 2;
+    let sql = `SELECT id, device_id AS "deviceId", user_id AS "userId", account_id AS "accountId", sensor_type AS "sensorType",
+                 value, unit, recorded_at AS "recordedAt", threshold_breach AS "thresholdBreach"
+          FROM vision_sensor_readings WHERE device_id = $1`;
+    if (userId) {
+      sql += ` AND user_id = ${paramIdx++}`;
+      params.push(userId);
+    }
+    if (accountId) {
+      sql += ` AND account_id = ${paramIdx++}`;
+      params.push(accountId);
+    }
+    sql += ` ORDER BY recorded_at DESC`;
     const rows = await this.database.query<SensorReading & {
-      device_id: string; account_id?: string; value: unknown;
-    }>(
-      `SELECT id, device_id AS "deviceId", account_id AS "accountId", sensor_type AS "sensorType",
-               value, unit, recorded_at AS "recordedAt", threshold_breach AS "thresholdBreach"
-       FROM vision_sensor_readings WHERE device_id = $1 ORDER BY recorded_at DESC`,
-      [deviceId],
-    );
+      device_id: string; user_id: string; account_id?: string; value: unknown;
+    }>(sql, params);
     return rows.map((r) => ({
       id: r.id,
       deviceId: r.deviceId,
+      userId: r.userId,
       accountId: r.accountId,
       sensorType: r.sensorType,
       value: typeof r.value === "string" ? JSON.parse(r.value) : r.value,
@@ -212,7 +223,6 @@ export class VisionService {
       thresholdBreach: r.thresholdBreach,
     }));
   }
-
   // ------------------------------------------------------------------
   // Capture a snapshot. Explicit permission required.
   // ------------------------------------------------------------------
@@ -342,6 +352,7 @@ export class VisionService {
 
   async recordSensorReading(input: {
     deviceId: DeviceId;
+    userId: UserId;
     accountId?: AccountId;
     sensorType: string;
     value: unknown;
@@ -351,6 +362,7 @@ export class VisionService {
     const reading: SensorReading = {
       id: crypto.randomUUID(),
       deviceId: input.deviceId,
+      userId: input.userId,
       accountId: input.accountId,
       sensorType: input.sensorType,
       value: input.value,
@@ -369,13 +381,16 @@ export class VisionService {
     return reading;
   }
 
-  async listSensorReadings(deviceId: DeviceId, accountId?: AccountId): Promise<SensorReading[]> {
+  async listSensorReadings(deviceId: DeviceId, accountId?: AccountId, userId?: UserId): Promise<SensorReading[]> {
     if (this.useDb) {
-      return this.dbListSensorReadings(deviceId);
+      return this.dbListSensorReadings(deviceId, accountId, userId);
     }
     const all = this.sensorReadings.get(deviceId) ?? [];
-    if (!accountId) return Promise.resolve(all);
-    return Promise.resolve(all.filter((r) => r.accountId === accountId));
+    return Promise.resolve(all.filter((r) => {
+      if (userId && r.userId !== userId) return false;
+      if (accountId && (!r.accountId || r.accountId !== accountId)) return false;
+      return true;
+    }));
   }
 
   async listSnapshots(userId: UserId, accountId?: AccountId): Promise<CameraSnapshot[]> {

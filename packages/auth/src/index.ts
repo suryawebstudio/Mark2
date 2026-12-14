@@ -174,8 +174,10 @@ function generateRefreshToken(): string {
 }
 
 function generatePairingCode(): string {
-  // 6-digit numeric code for out-of-band device pairing.
-  return Array.from({ length: 6 }, () => String(Math.floor(Math.random() * 10))).join("");
+  // 6-digit numeric code for out-of-band device pairing. Uses the CSPRNG
+  // (crypto.randomBytes) instead of Math.random so codes cannot be predicted.
+  const bytes = randomBytes(6);
+  return Array.from(bytes, (b) => String(b % 10)).join("");
 }
 
 // ---------------------------------------------------------------------------
