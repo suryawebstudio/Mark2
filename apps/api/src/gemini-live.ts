@@ -67,12 +67,10 @@ export async function createGeminiLiveToken(
       "x-goog-api-key": apiKey,
     },
     body: JSON.stringify({
-      authToken: {
-        uses: 1,
-        expireTime: expiresAt,
-        newSessionExpireTime: newSessionExpiresAt,
-        bidiGenerateContentSetup: setup,
-      },
+      uses: 1,
+      expireTime: expiresAt,
+      newSessionExpireTime: newSessionExpiresAt,
+      bidiGenerateContentSetup: setup,
     }),
     signal: AbortSignal.timeout(10_000),
   });
