@@ -52,6 +52,12 @@
   color: #f0f2ee;
 }
 
+.app-composer .voice-input-button.is-speaking {
+  border-color: rgba(228,232,226,.42);
+  background: rgba(228,232,226,.08);
+  color: #e8ece6;
+}
+
 .app-composer .voice-status {
   margin: 7px 0 0;
   color: #b8beb5;

@@ -3,6 +3,7 @@ import type { FormEvent, ReactNode } from "react";
 import Waves from "./components/reactbits/Waves.tsx";
 import { markApi } from "./api-client.ts";
 import PasswordResetScreen, { hasPasswordResetLink } from "./PasswordResetScreen.tsx";
+import { LiveVoiceClient } from "./live-voice-client.ts";
 import "./voice-chat.css";
 
 type Section = "Assistant" | "Tasks" | "Capabilities" | "Integrations" | "Knowledge" | "Analytics" | "Approvals" | "Routines" | "Handoff" | "Devices" | "Security" | "Observability";
@@ -14,25 +15,6 @@ type WorkspaceData = {
   metrics: any[]; routines: any[]; approvals: any[]; handoffs: any[]; security: any[];
   connectedDevices: any[]; authDevices: any[]; health: any[]; alerts: any[];
 };
-type BrowserSpeechResult = { isFinal: boolean; 0?: { transcript: string } };
-type BrowserSpeechRecognition = {
-  lang: string;
-  continuous: boolean;
-  interimResults: boolean;
-  onstart: (() => void) | null;
-  onresult: ((event: { results: ArrayLike<BrowserSpeechResult> }) => void) | null;
-  onerror: ((event: { error: string }) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-  abort: () => void;
-};
-type BrowserSpeechRecognitionConstructor = new () => BrowserSpeechRecognition;
-type SpeechWindow = Window & {
-  SpeechRecognition?: BrowserSpeechRecognitionConstructor;
-  webkitSpeechRecognition?: BrowserSpeechRecognitionConstructor;
-};
-
 const EMPTY_DATA: WorkspaceData = {
   tasks: [], capabilities: [], tools: [], integrations: [], documents: [], metrics: [], routines: [],
   approvals: [], handoffs: [], security: [], connectedDevices: [], authDevices: [], health: [], alerts: [],
@@ -136,7 +118,7 @@ export default function Mark2App() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState("");
   const [voiceReplies, setVoiceReplies] = useState(false);
-  const [voiceInputState, setVoiceInputState] = useState<"idle" | "starting" | "listening" | "stopping">("idle");
+  const [voiceInputState, setVoiceInputState] = useState<"idle" | "starting" | "listening" | "speaking" | "stopping">("idle");
   const [voiceStatus, setVoiceStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
@@ -151,112 +133,77 @@ export default function Mark2App() {
   const [integrationProvider, setIntegrationProvider] = useState("email");
   const messageEndRef = useRef<HTMLDivElement>(null);
   const conversationIdRef = useRef<string | undefined>(undefined);
-  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const liveVoiceRef = useRef<LiveVoiceClient | null>(null);
   const voiceRepliesRef = useRef(false);
   const speechOutputAvailable = typeof window !== "undefined" && typeof window.speechSynthesis !== "undefined" && typeof SpeechSynthesisUtterance !== "undefined";
 
-  function cancelVoiceInput() {
-    const recognition = recognitionRef.current;
-    if (recognition) {
-      recognition.onstart = null;
-      recognition.onresult = null;
-      recognition.onerror = null;
-      recognition.onend = null;
-      try { recognition.abort(); } catch { /* The browser may already have stopped listening. */ }
-    }
-    recognitionRef.current = null;
+  function stopLiveVoice(message = "") {
+    liveVoiceRef.current?.stop();
+    liveVoiceRef.current = null;
     setVoiceInputState("idle");
-    setVoiceStatus("");
-  }
-
-  function startVoiceInput() {
-    if (!window.isSecureContext) {
-      setVoiceStatus("Microphone access requires a secure HTTPS connection.");
-      return;
-    }
-    const speechWindow = window as SpeechWindow;
-    const Recognition = speechWindow.SpeechRecognition || speechWindow.webkitSpeechRecognition;
-    if (!Recognition) {
-      setVoiceStatus("Voice input is unavailable in this browser. You can still type your message.");
-      return;
-    }
-    if (speechOutputAvailable) window.speechSynthesis.cancel();
-    let finalTranscript = "";
-    let latestTranscript = "";
-    let recognitionError = "";
-    try {
-      const recognition = new Recognition();
-      recognition.lang = navigator.language || "en-US";
-      recognition.continuous = false;
-      recognition.interimResults = true;
-      recognition.onstart = () => {
-        setVoiceInputState("listening");
-        setVoiceStatus("Listening… speak now, then tap Stop.");
-      };
-      recognition.onresult = event => {
-        const finalParts: string[] = [];
-        const interimParts: string[] = [];
-        for (let index = 0; index < event.results.length; index += 1) {
-          const result = event.results[index];
-          const transcript = result?.[0]?.transcript?.trim();
-          if (!transcript) continue;
-          (result.isFinal ? finalParts : interimParts).push(transcript);
-        }
-        finalTranscript = finalParts.join(" ").trim();
-        latestTranscript = [...finalParts, ...interimParts].join(" ").trim();
-        setVoiceStatus("Listening…");
-      };
-      recognition.onerror = event => {
-        const messages: Record<string, string> = {
-          "not-allowed": "Microphone access is blocked. Allow it in browser settings and try again.",
-          "service-not-allowed": "Browser speech recognition is blocked for this site.",
-          "audio-capture": "No microphone is available.",
-          network: "The browser speech service is unavailable. Try again later.",
-          "no-speech": "No speech detected. Tap Talk to try again.",
-          aborted: "Voice input was cancelled.",
-        };
-        recognitionError = messages[event.error] || "Voice input stopped unexpectedly. Try again.";
-        setVoiceStatus(recognitionError);
-      };
-      recognition.onend = () => {
-        if (recognitionRef.current === recognition) recognitionRef.current = null;
-        setVoiceInputState("idle");
-        const transcript = (finalTranscript || latestTranscript).trim();
-        if (transcript) {
-          setDraft(current => current.trim() ? `${current.trim()} ${transcript}` : transcript);
-          setVoiceStatus("Transcript ready. Review it, then send.");
-        } else if (recognitionError) {
-          setVoiceStatus(recognitionError);
-        } else {
-          setVoiceStatus("No speech detected. Tap Talk to try again.");
-        }
-      };
-      recognitionRef.current = recognition;
-      setVoiceInputState("starting");
-      setVoiceStatus("Requesting microphone access…");
-      recognition.start();
-    } catch {
-      recognitionRef.current = null;
-      setVoiceInputState("idle");
-      setVoiceStatus("Voice input couldn't start. Check microphone access and try again.");
-    }
+    setVoiceStatus(message);
   }
 
   function toggleVoiceInput() {
     if (voiceInputState !== "idle") {
-      if (recognitionRef.current) {
-        setVoiceInputState("stopping");
-        setVoiceStatus("Finishing voice input…");
-        try { recognitionRef.current.stop(); } catch {
-          try { recognitionRef.current.abort(); } catch { /* The browser may already have stopped listening. */ }
-          recognitionRef.current = null;
-          setVoiceInputState("idle");
-          setVoiceStatus("Voice input couldn't stop cleanly. Tap Talk to try again.");
-        }
-      }
+      setVoiceInputState("stopping");
+      stopLiveVoice("Live voice session ended.");
       return;
     }
-    startVoiceInput();
+    if (!session) return;
+    if (speechOutputAvailable) window.speechSynthesis.cancel();
+
+    setVoiceInputState("starting");
+    setVoiceStatus("Starting Gemini Live voice…");
+    const client = new LiveVoiceClient({
+      onStatus: (state, message) => {
+        if (liveVoiceRef.current !== client) return;
+        setVoiceInputState(state === "connecting" ? "starting" : state);
+        setVoiceStatus(message);
+      },
+      onTranscript: message => {
+        if (liveVoiceRef.current === client && message) setVoiceStatus(message);
+      },
+      onTurn: async turn => {
+        if (liveVoiceRef.current !== client) return;
+        try {
+          const result = await markApi.request<{ conversationId?: string }>("/v1/conversation/live-turn", {
+            method: "POST",
+            body: JSON.stringify({
+              conversationId: conversationIdRef.current,
+              userText: turn.userText,
+              assistantText: turn.assistantText,
+              idempotencyKey: idempotencyKey(),
+            }),
+          });
+          conversationIdRef.current = result.conversationId || conversationIdRef.current;
+          setMessages(previous => [
+            ...previous,
+            { id: crypto.randomUUID(), role: "user", content: turn.userText, createdAt: new Date().toISOString() },
+            { id: crypto.randomUUID(), role: "assistant", content: turn.assistantText, createdAt: new Date().toISOString() },
+          ]);
+          await loadWorkspace(session);
+        } catch (error) {
+          setVoiceStatus(error instanceof Error ? error.message : "Voice turn could not be saved.");
+        }
+      },
+      onError: message => {
+        if (liveVoiceRef.current === client) setVoiceStatus(message);
+      },
+      onEnded: message => {
+        if (liveVoiceRef.current !== client) return;
+        liveVoiceRef.current = null;
+        setVoiceInputState("idle");
+        setVoiceStatus(message);
+      },
+    });
+    liveVoiceRef.current = client;
+    void client.connect().catch(error => {
+      if (liveVoiceRef.current !== client) return;
+      liveVoiceRef.current = null;
+      setVoiceInputState("idle");
+      setVoiceStatus(error instanceof Error ? error.message : "Live voice could not start.");
+    });
   }
 
   function toggleVoiceReplies() {
@@ -347,25 +294,19 @@ export default function Mark2App() {
 
   useEffect(() => {
     if (session && section === "Assistant") return;
-    cancelVoiceInput();
+    stopLiveVoice();
     if (speechOutputAvailable) window.speechSynthesis.cancel();
     if (!session) { voiceRepliesRef.current = false; setVoiceReplies(false); }
   }, [session, section]);
 
   useEffect(() => () => {
-    const recognition = recognitionRef.current;
-    if (recognition) {
-      recognition.onstart = null;
-      recognition.onresult = null;
-      recognition.onerror = null;
-      recognition.onend = null;
-      try { recognition.abort(); } catch { /* The browser may already have stopped listening. */ }
-    }
+    liveVoiceRef.current?.stop();
+    liveVoiceRef.current = null;
     if (typeof window !== "undefined" && typeof window.speechSynthesis !== "undefined") window.speechSynthesis.cancel();
   }, []);
 
   async function logout() {
-    cancelVoiceInput();
+    stopLiveVoice();
     if (speechOutputAvailable) window.speechSynthesis.cancel();
     voiceRepliesRef.current = false;
     setVoiceReplies(false);
@@ -503,12 +444,12 @@ export default function Mark2App() {
             <span className="composer-hint voice-hint">↵ to send <span>·</span> shift + ↵ for a new line</span>
             <div className="voice-composer-actions">
               <button type="button" className={`voice-reply-toggle ${voiceReplies ? "is-on" : ""}`} aria-pressed={voiceReplies} disabled={!speechOutputAvailable} title={speechOutputAvailable ? "Read Mark's new replies aloud" : "Spoken replies are unavailable in this browser"} onClick={toggleVoiceReplies}>Read replies · {speechOutputAvailable ? (voiceReplies ? "On" : "Off") : "Unavailable"}</button>
-              <button type="button" className={`voice-input-button ${voiceInputState === "listening" ? "is-listening" : ""}`} aria-label={voiceInputState === "idle" ? "Speak a message" : "Stop listening"} aria-pressed={voiceInputState !== "idle"} disabled={busy && voiceInputState === "idle"} onClick={toggleVoiceInput}>{voiceInputState === "idle" ? "Talk" : voiceInputState === "starting" ? "Starting…" : voiceInputState === "stopping" ? "Finishing…" : "Stop"}</button>
+              <button type="button" className={`voice-input-button ${voiceInputState === "listening" ? "is-listening" : ""} ${voiceInputState === "speaking" ? "is-speaking" : ""}`} aria-label={voiceInputState === "idle" ? "Start Gemini Live voice" : "Stop Gemini Live voice"} aria-pressed={voiceInputState !== "idle"} disabled={busy && voiceInputState === "idle"} onClick={toggleVoiceInput}>{voiceInputState === "idle" ? "Talk" : voiceInputState === "starting" ? "Starting…" : voiceInputState === "stopping" ? "Finishing…" : voiceInputState === "speaking" ? "Speaking · Stop" : "Stop"}</button>
               <button className="send-button" aria-label="Send message" disabled={busy || !draft.trim() || voiceInputState !== "idle"}>{busy ? "…" : "↑"}</button>
             </div>
           </div>
           {voiceStatus && <div className="voice-status" role="status" aria-live="polite">{voiceStatus}</div>}
-          <p className="voice-privacy-note">Voice recognition is browser-provided; audio may be processed by your browser’s speech service.</p>
+          <p className="voice-privacy-note">Gemini Live streams microphone audio over a secure connection and returns Mark’s spoken replies in real time.</p>
         </form>
       </div>;
       case "Tasks": return <Page title="Tasks" subtitle="Review plans, run steps, and stop work in progress.">
