@@ -34,6 +34,7 @@ import { sendPasswordResetEmail } from "./password-reset-email.ts";
 import { defaultDatabase } from "../../../packages/database/src/index.ts";
 import { defaultCache } from "../../../packages/cache/src/index.ts";
 import { logProduction, renderPrometheusMetrics, requestObservabilityMiddleware } from "./observability.ts";
+import { createGeminiLiveToken } from "./gemini-live.ts";
 
 const defaultModelGateway = new ModelGateway({
   provider: runtimeConfig.modelGatewayProvider,
@@ -118,6 +119,13 @@ export const AuthRevokeDeviceParamsSchema = z.object({
 export const ConversationSchema = z.object({
   text: z.string().min(1),
   conversationId: z.string().uuid().optional(),
+});
+
+export const LiveVoiceTurnSchema = z.object({
+  conversationId: z.string().uuid().optional(),
+  userText: z.string().trim().min(1).max(4000),
+  assistantText: z.string().trim().min(1).max(8000),
+  idempotencyKey: z.string().uuid(),
 });
 
 export const IntegrationsConnectSchema = z.object({
@@ -762,6 +770,27 @@ export function createApp() {
     res.type("text/plain; version=0.0.4").send(renderPrometheusMetrics());
   });
 
+  app.post("/v1/voice/live-token", requireAuth, async (req, res) => {
+    const ctx = req.authContext!;
+    if (runtimeConfig.modelGatewayProvider !== "gemini" || !runtimeConfig.modelGatewayApiKey) {
+      return res.status(503).json({ error: "Live voice is not configured for this API." });
+    }
+
+    try {
+      const identity = ctx.accountId ?? ctx.userId;
+      const limit = await defaultCache.rateLimitHit(`live-voice-token:${identity}`, 60, 6);
+      if (limit.limited) return res.status(429).json({ error: "Too many voice sessions started. Wait a minute and try again." });
+
+      const token = await createGeminiLiveToken(runtimeConfig.modelGatewayApiKey);
+      res.set("Cache-Control", "no-store");
+      return res.json(token);
+    } catch (error) {
+      const status = error instanceof Error ? error.message.match(/status (\d{3})$/)?.[1] : undefined;
+      logProduction("warn", "live_voice_token_failed", { upstreamStatus: status ?? "unavailable" });
+      return res.status(502).json({ error: "Live voice is temporarily unavailable. Check Gemini Live API access and try again." });
+    }
+  });
+
   // ---------------------------------------------------------------------------
   // Auth: registration
   // ---------------------------------------------------------------------------
@@ -1141,6 +1170,48 @@ export function createApp() {
     } catch (err: any) {
       await failIdempotency(key, err.message);
       return res.status(modelErrorStatus(err)).json({ error: err.message });
+    }
+  });
+
+  app.post("/v1/conversation/live-turn", requireAuth, async (req, res) => {
+    const ctx = req.authContext!;
+    const body = parseBody(req, LiveVoiceTurnSchema);
+    if (!body) return res.status(400).json({ error: "Invalid voice transcript" });
+
+    const outcome = await enforceIdempotencyKey(body.idempotencyKey);
+    if (outcome.kind === "pending") {
+      return res.status(409).json({ error: "This voice turn is already being saved." });
+    }
+    if (outcome.kind === "duplicate") {
+      return res.json({ ...(outcome.replayResult as Record<string, unknown>), replayed: true });
+    }
+
+    try {
+      const accountId = enforceAccountId(ctx);
+      let targetConvId = body.conversationId as ConversationId | undefined;
+      if (!targetConvId) {
+        const conversation = await defaultOrchestrator.createConversationAsync(ctx.userId, ctx.deviceId, "Voice conversation", accountId);
+        targetConvId = conversation.id;
+      } else {
+        const conversation = await defaultOrchestrator.getConversationAsync(targetConvId);
+        if (!conversation) {
+          await failIdempotency(outcome.key, "Conversation not found");
+          return res.status(404).json({ error: "Conversation not found" });
+        }
+        if (conversation.userId !== ctx.userId || (ctx.accountId && conversation.accountId !== ctx.accountId)) {
+          await failIdempotency(outcome.key, "Forbidden");
+          return res.status(403).json({ error: "Forbidden" });
+        }
+      }
+
+      await defaultOrchestrator.appendMessageAsync(targetConvId, "user", body.userText);
+      await defaultOrchestrator.appendMessageAsync(targetConvId, "assistant", body.assistantText);
+      const result = { conversationId: targetConvId, persisted: true };
+      await completeIdempotency(outcome.key, result);
+      return res.json(result);
+    } catch {
+      await failIdempotency(outcome.key, "Voice transcript persistence failed");
+      return res.status(500).json({ error: "Voice transcript could not be saved." });
     }
   });
 
