@@ -66,6 +66,82 @@
   line-height: 1.5;
 }
 
+.app-composer .voice-diagnostics {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 7px 0 0;
+  color: #858d83;
+  font: 8px 'DM Mono', monospace;
+  letter-spacing: .02em;
+  line-height: 1;
+  text-transform: uppercase;
+}
+
+.app-composer .voice-diagnostic-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.app-composer .voice-diagnostic-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #778178;
+  box-shadow: 0 0 0 2px rgba(119,129,120,.12);
+}
+
+.app-composer .diagnostics-connected .voice-diagnostic-dot {
+  background: #a9c7a9;
+  box-shadow: 0 0 0 2px rgba(169,199,169,.13);
+}
+
+.app-composer .diagnostics-reconnecting .voice-diagnostic-dot {
+  background: #d2b47b;
+  box-shadow: 0 0 0 2px rgba(210,180,123,.14);
+  animation: voice-diagnostic-pulse 1.1s ease-in-out infinite;
+}
+
+.app-composer .voice-diagnostic-divider {
+  width: 1px;
+  height: 10px;
+  background: var(--border-strong);
+}
+
+.app-composer .voice-buffer-item {
+  color: #727a70;
+}
+
+.app-composer .voice-buffer-track {
+  display: inline-flex;
+  align-items: center;
+  width: 34px;
+  height: 4px;
+  overflow: hidden;
+  border: 1px solid rgba(173,183,171,.22);
+  border-radius: 99px;
+}
+
+.app-composer .voice-buffer-track span {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  border-radius: inherit;
+  background: #9fb39c;
+  transition: width .18s ease;
+}
+
+.app-composer .diagnostics-reconnecting .voice-buffer-track span {
+  background: #b89862;
+}
+
+@keyframes voice-diagnostic-pulse {
+  0%, 100% { opacity: .42; }
+  50% { opacity: 1; }
+}
+
 .app-composer .voice-privacy-note {
   margin: 5px 0 0;
   color: #727870;
@@ -96,7 +172,10 @@
 
 @media (prefers-reduced-motion: reduce) {
   .app-composer .voice-reply-toggle,
-  .app-composer .voice-input-button {
+  .app-composer .voice-input-button,
+  .app-composer .voice-buffer-track span,
+  .app-composer .diagnostics-reconnecting .voice-diagnostic-dot {
     transition: none;
+    animation: none;
   }
 }

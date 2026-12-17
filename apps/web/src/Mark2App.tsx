@@ -3,7 +3,7 @@ import type { FormEvent, ReactNode } from "react";
 import Waves from "./components/reactbits/Waves.tsx";
 import { markApi } from "./api-client.ts";
 import PasswordResetScreen, { hasPasswordResetLink } from "./PasswordResetScreen.tsx";
-import { LiveVoiceClient } from "./live-voice-client.ts";
+import { LiveVoiceClient, type LiveVoiceDiagnostics } from "./live-voice-client.ts";
 import "./voice-chat.css";
 
 type Section = "Assistant" | "Tasks" | "Capabilities" | "Integrations" | "Knowledge" | "Analytics" | "Approvals" | "Routines" | "Handoff" | "Devices" | "Security" | "Observability";
@@ -120,6 +120,7 @@ export default function Mark2App() {
   const [voiceReplies, setVoiceReplies] = useState(false);
   const [voiceInputState, setVoiceInputState] = useState<"idle" | "starting" | "listening" | "speaking" | "stopping">("idle");
   const [voiceStatus, setVoiceStatus] = useState("");
+  const [voiceDiagnostics, setVoiceDiagnostics] = useState<LiveVoiceDiagnostics | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [currentTask, setCurrentTask] = useState<any>(null);
@@ -141,6 +142,7 @@ export default function Mark2App() {
     liveVoiceRef.current?.stop();
     liveVoiceRef.current = null;
     setVoiceInputState("idle");
+    setVoiceDiagnostics(null);
     setVoiceStatus(message);
   }
 
@@ -160,6 +162,9 @@ export default function Mark2App() {
         if (liveVoiceRef.current !== client) return;
         setVoiceInputState(state === "connecting" ? "starting" : state);
         setVoiceStatus(message);
+      },
+      onDiagnostics: diagnostics => {
+        if (liveVoiceRef.current === client) setVoiceDiagnostics(diagnostics);
       },
       onTranscript: message => {
         if (liveVoiceRef.current === client && message) setVoiceStatus(message);
@@ -194,6 +199,7 @@ export default function Mark2App() {
         if (liveVoiceRef.current !== client) return;
         liveVoiceRef.current = null;
         setVoiceInputState("idle");
+        setVoiceDiagnostics(null);
         setVoiceStatus(message);
       },
     });
@@ -202,6 +208,7 @@ export default function Mark2App() {
       if (liveVoiceRef.current !== client) return;
       liveVoiceRef.current = null;
       setVoiceInputState("idle");
+      setVoiceDiagnostics(null);
       setVoiceStatus(error instanceof Error ? error.message : "Live voice could not start.");
     });
   }
@@ -449,6 +456,7 @@ export default function Mark2App() {
             </div>
           </div>
           {voiceStatus && <div className="voice-status" role="status" aria-live="polite">{voiceStatus}</div>}
+          {voiceDiagnostics && voiceInputState !== "idle" && <VoiceDiagnosticsPanel diagnostics={voiceDiagnostics} />}
           <p className="voice-privacy-note">Gemini Live streams microphone audio over a secure connection and returns Mark’s spoken replies in real time.</p>
         </form>
       </div>;
@@ -499,6 +507,29 @@ export default function Mark2App() {
       {notice && section !== "Assistant" && <div className="toast-notice" role="status">{notice}<button onClick={() => setNotice("")} aria-label="Dismiss">×</button></div>}
     </section>
   </main>;
+}
+
+function VoiceDiagnosticsPanel({ diagnostics }: { diagnostics: LiveVoiceDiagnostics }) {
+  const connectionLabel = diagnostics.connection === "reconnecting"
+    ? `Reconnecting ${diagnostics.reconnectAttempt}/${diagnostics.maxReconnectAttempts}`
+    : diagnostics.connection === "connecting"
+      ? "Connecting"
+      : diagnostics.connection === "connected"
+        ? "Connected"
+        : "Ended";
+  const bufferLabel = diagnostics.bufferState === "empty"
+    ? "Audio buffer empty"
+    : diagnostics.bufferState === "buffering"
+      ? "Audio buffering"
+      : diagnostics.bufferState === "ready"
+        ? "Audio buffered"
+        : "Audio draining";
+  const bufferWidth = Math.min(100, Math.max(4, diagnostics.bufferedMs / 12));
+  return <div className={`voice-diagnostics diagnostics-${diagnostics.connection}`} aria-label="Live voice connection status">
+    <span className="voice-diagnostic-item"><i className="voice-diagnostic-dot" aria-hidden="true" />{connectionLabel}</span>
+    <span className="voice-diagnostic-divider" aria-hidden="true" />
+    <span className="voice-diagnostic-item voice-buffer-item"><span className="voice-buffer-track" aria-hidden="true"><span style={{ width: `${bufferWidth}%` }} /></span>{bufferLabel} · {diagnostics.bufferedMs}ms</span>
+  </div>;
 }
 
 function Page({ title, subtitle, children }: { title: string; subtitle: string; children: ReactNode }) {

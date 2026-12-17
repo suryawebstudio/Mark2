@@ -1,6 +1,13 @@
 import { markApi } from "./api-client.ts";
 
 type LiveVoiceState = "connecting" | "listening" | "speaking";
+export type LiveVoiceDiagnostics = {
+  connection: "connecting" | "connected" | "reconnecting" | "ended";
+  reconnectAttempt: number;
+  maxReconnectAttempts: number;
+  bufferState: "empty" | "buffering" | "ready" | "draining";
+  bufferedMs: number;
+};
 type LiveTokenResponse = {
   token: string;
   expiresAt: string;
@@ -9,6 +16,7 @@ type LiveTokenResponse = {
 type LiveTurn = { userText: string; assistantText: string };
 type LiveVoiceCallbacks = {
   onStatus: (state: LiveVoiceState, message: string) => void;
+  onDiagnostics?: (diagnostics: LiveVoiceDiagnostics) => void;
   onTranscript: (message: string) => void;
   onTurn: (turn: LiveTurn) => void;
   onError: (message: string) => void;
@@ -108,6 +116,7 @@ export class LiveVoiceClient {
 
   constructor(callbacks: LiveVoiceCallbacks) {
     this.callbacks = callbacks;
+    this.emitDiagnostics("ended");
   }
 
   async connect(): Promise<void> {
@@ -120,6 +129,7 @@ export class LiveVoiceClient {
     this.stopped = false;
     this.reconnectAttempt = 0;
     this.connectionGeneration += 1;
+    this.emitDiagnostics("connecting");
 
     try {
       await this.initializeAudio();
@@ -152,6 +162,7 @@ export class LiveVoiceClient {
       }
     }
     this.cleanup();
+    this.emitDiagnostics("ended");
   }
 
   private async initializeAudio(): Promise<void> {
@@ -194,6 +205,7 @@ export class LiveVoiceClient {
     const generation = this.connectionGeneration;
     this.setupComplete = false;
     this.audioInputEnabled = false;
+    this.emitDiagnostics(isInitialConnection ? "connecting" : "reconnecting");
     this.callbacks.onStatus("connecting", isInitialConnection ? "Connecting to Mark’s live voice…" : "Reconnecting to Mark’s live voice…");
 
     const token = await markApi.request<LiveTokenResponse>("/v1/voice/live-token", {
@@ -275,6 +287,7 @@ export class LiveVoiceClient {
         this.setupResolve?.();
         this.setupResolve = null;
         this.setupReject = null;
+        this.emitDiagnostics("connected");
         this.callbacks.onStatus("listening", "Live conversation active. Speak naturally; you can interrupt Mark by talking.");
       }
 
@@ -374,6 +387,7 @@ export class LiveVoiceClient {
     if (this.reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) {
       this.stopped = true;
       this.cleanup();
+      this.emitDiagnostics("ended");
       this.callbacks.onEnded("Live voice could not reconnect. Please start a new voice session.");
       return;
     }
@@ -385,6 +399,7 @@ export class LiveVoiceClient {
     );
     const generation = this.connectionGeneration;
     this.callbacks.onStatus("connecting", `${reason} Reconnecting in ${Math.ceil(delay / 1000)}s…`);
+    this.emitDiagnostics("reconnecting");
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = undefined;
       if (this.stopped || generation !== this.connectionGeneration) return;
@@ -414,9 +429,11 @@ export class LiveVoiceClient {
       const startAt = Math.max(this.outputContext.currentTime + 0.02, this.playbackAt);
       this.playbackAt = startAt + audio.duration;
       this.playbackSources.add(source);
+      this.emitDiagnostics("connected");
       source.onended = () => {
         this.playbackSources.delete(source);
         try { source.disconnect(); } catch { /* Already disconnected. */ }
+        this.emitDiagnostics("connected");
         if (this.playbackSources.size === 0 && this.turnCompleteSeen && !this.stopped) {
           this.callbacks.onStatus("listening", "Listening…");
         }
@@ -438,6 +455,26 @@ export class LiveVoiceClient {
     }
     this.playbackSources.clear();
     this.playbackAt = this.outputContext?.currentTime ?? 0;
+    this.emitDiagnostics("connected");
+  }
+
+  private emitDiagnostics(connection: LiveVoiceDiagnostics["connection"]): void {
+    const currentTime = this.outputContext?.currentTime ?? 0;
+    const bufferedMs = Math.max(0, Math.round((this.playbackAt - currentTime) * 1000));
+    const bufferState = bufferedMs <= 20
+      ? "empty"
+      : bufferedMs < 180
+        ? "buffering"
+        : bufferedMs > 900
+          ? "ready"
+          : "draining";
+    this.callbacks.onDiagnostics?.({
+      connection,
+      reconnectAttempt: this.reconnectAttempt,
+      maxReconnectAttempts: MAX_RECONNECT_ATTEMPTS,
+      bufferState,
+      bufferedMs,
+    });
   }
 
   private notifyTranscript(): void {
