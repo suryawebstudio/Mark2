@@ -35,6 +35,10 @@ type LiveServerMessage = {
 const LIVE_SOCKET_URL = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained";
 const LIVE_PCM_MIME = "audio/pcm;rate=16000";
 const LIVE_OUTPUT_RATE = 24_000;
+const SETUP_TIMEOUT_MS = 15_000;
+const MAX_RECONNECT_ATTEMPTS = 8;
+const INITIAL_RECONNECT_DELAY_MS = 1_000;
+const MAX_RECONNECT_DELAY_MS = 30_000;
 
 function mergeTranscript(current: string, next: string): string {
   const value = next.trim();
@@ -69,9 +73,14 @@ function mapMicrophoneError(error: unknown): string {
   return error instanceof Error ? error.message : "Live voice could not start.";
 }
 
+function serverErrorMessage(error: LiveServerMessage["error"]): string {
+  if (typeof error === "string") return error;
+  return error?.message || "Gemini Live returned an error.";
+}
+
 export class LiveVoiceClient {
   private readonly callbacks: LiveVoiceCallbacks;
-  private stopped = false;
+  private stopped = true;
   private setupComplete = false;
   private audioInputEnabled = false;
   private ignoreAudioUntilTurnComplete = false;
@@ -88,6 +97,9 @@ export class LiveVoiceClient {
   private playbackAt = 0;
   private setupTimeout: number | undefined;
   private finalizeTimeout: number | undefined;
+  private reconnectTimer: number | undefined;
+  private connectionGeneration = 0;
+  private reconnectAttempt = 0;
   private setupResolve: (() => void) | null = null;
   private setupReject: ((error: Error) => void) | null = null;
   private currentUserText = "";
@@ -103,77 +115,18 @@ export class LiveVoiceClient {
     if (!navigator.mediaDevices?.getUserMedia || typeof AudioWorkletNode === "undefined" || typeof WebSocket === "undefined") {
       throw new Error("Live voice is not supported in this browser. Try a current version of Chrome, Edge, or Safari over HTTPS.");
     }
+    if (!this.stopped) return;
+
+    this.stopped = false;
+    this.reconnectAttempt = 0;
+    this.connectionGeneration += 1;
 
     try {
-      this.callbacks.onStatus("connecting", "Requesting microphone access…");
-      const microphone = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
-      if (this.stopped) {
-        microphone.getTracks().forEach(track => track.stop());
-        throw new Error("Voice connection cancelled.");
-      }
-      this.microphone = microphone;
-
-      this.inputContext = new AudioContext({ sampleRate: 16_000 });
-      this.outputContext = new AudioContext({ sampleRate: LIVE_OUTPUT_RATE });
-      await Promise.all([this.inputContext.resume(), this.outputContext.resume()]);
-      await this.inputContext.audioWorklet.addModule(new URL("/live-audio-worklet.js", window.location.origin));
-      if (this.stopped) throw new Error("Voice connection cancelled.");
-
-      this.inputSource = this.inputContext.createMediaStreamSource(microphone);
-      this.inputWorklet = new AudioWorkletNode(this.inputContext, "mark-live-pcm-capture", {
-        numberOfInputs: 1,
-        numberOfOutputs: 1,
-        outputChannelCount: [1],
-        processorOptions: { targetRate: 16_000, frameMs: 100 },
-      });
-      this.muteGain = this.inputContext.createGain();
-      this.muteGain.gain.value = 0;
-      this.outputGain = this.outputContext.createGain();
-      this.outputGain.gain.value = 0.92;
-      this.outputGain.connect(this.outputContext.destination);
-      this.inputWorklet.port.onmessage = event => this.sendAudioFrame(event.data);
-      this.inputSource.connect(this.inputWorklet);
-      this.inputWorklet.connect(this.muteGain);
-      this.muteGain.connect(this.inputContext.destination);
-
-      this.callbacks.onStatus("connecting", "Connecting to Mark’s live voice…");
-      const token = await markApi.request<LiveTokenResponse>("/v1/voice/live-token", {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
-      if (this.stopped) throw new Error("Voice connection cancelled.");
-
-      this.socket = new WebSocket(`${LIVE_SOCKET_URL}?access_token=${encodeURIComponent(token.token)}`);
-      await new Promise<void>((resolve, reject) => {
-        this.setupResolve = resolve;
-        this.setupReject = reject;
-        this.setupTimeout = window.setTimeout(() => {
-          this.failBeforeSetup(new Error("Mark’s live voice connection timed out. Please try again."));
-        }, 15_000);
-
-        const socket = this.socket!;
-        socket.onopen = () => {
-          if (!this.stopped && socket.readyState === WebSocket.OPEN) {
-            socket.send(JSON.stringify({ setup: token.setup }));
-          }
-        };
-        socket.onmessage = event => { void this.handleSocketMessage(event.data); };
-        socket.onerror = () => {
-          this.failConnection(new Error("Could not connect to Gemini Live. Check the API’s Gemini Live access and try again."));
-        };
-        socket.onclose = () => {
-          if (this.stopped) return;
-          if (!this.setupComplete) {
-            this.failBeforeSetup(new Error("Gemini Live closed the connection before setup completed. Check model access and try again."));
-            return;
-          }
-          this.finishFromRemote("Live voice connection ended.");
-        };
-      });
+      await this.initializeAudio();
+      await this.openSocket(true);
     } catch (error) {
       this.stopped = true;
+      this.cancelReconnect();
       this.cleanup();
       if (error instanceof Error && error.message === "Voice connection cancelled.") throw error;
       throw new Error(mapMicrophoneError(error));
@@ -184,18 +137,16 @@ export class LiveVoiceClient {
     if (this.stopped) return;
     if (this.turnCompleteSeen) this.finalizeTurn();
     this.stopped = true;
-    if (this.setupTimeout !== undefined) window.clearTimeout(this.setupTimeout);
-    this.setupTimeout = undefined;
-    this.setupResolve = null;
-    this.setupReject?.(new Error("Voice connection cancelled."));
-    this.setupReject = null;
+    this.connectionGeneration += 1;
+    this.cancelReconnect();
+    this.rejectSetup(new Error("Voice connection cancelled."));
+
     const socket = this.socket;
     this.socket = null;
+    this.setupComplete = false;
+    this.audioInputEnabled = false;
     if (socket) {
-      socket.onopen = null;
-      socket.onmessage = null;
-      socket.onerror = null;
-      socket.onclose = null;
+      this.detachSocket(socket);
       if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
         try { socket.close(1000, "Voice chat ended"); } catch { /* It may already be closing. */ }
       }
@@ -203,27 +154,124 @@ export class LiveVoiceClient {
     this.cleanup();
   }
 
-  private async handleSocketMessage(data: unknown): Promise<void> {
-    if (this.stopped) return;
+  private async initializeAudio(): Promise<void> {
+    this.callbacks.onStatus("connecting", "Requesting microphone access…");
+    const microphone = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    if (this.stopped) {
+      microphone.getTracks().forEach(track => track.stop());
+      throw new Error("Voice connection cancelled.");
+    }
+    this.microphone = microphone;
+
+    this.inputContext = new AudioContext({ sampleRate: 16_000 });
+    this.outputContext = new AudioContext({ sampleRate: LIVE_OUTPUT_RATE });
+    await Promise.all([this.inputContext.resume(), this.outputContext.resume()]);
+    await this.inputContext.audioWorklet.addModule(new URL("/live-audio-worklet.js", window.location.origin));
+    if (this.stopped) throw new Error("Voice connection cancelled.");
+
+    this.inputSource = this.inputContext.createMediaStreamSource(microphone);
+    this.inputWorklet = new AudioWorkletNode(this.inputContext, "mark-live-pcm-capture", {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      outputChannelCount: [1],
+      processorOptions: { targetRate: 16_000, frameMs: 100 },
+    });
+    this.muteGain = this.inputContext.createGain();
+    this.muteGain.gain.value = 0;
+    this.outputGain = this.outputContext.createGain();
+    this.outputGain.gain.value = 0.92;
+    this.outputGain.connect(this.outputContext.destination);
+    this.inputWorklet.port.onmessage = event => this.sendAudioFrame(event.data);
+    this.inputSource.connect(this.inputWorklet);
+    this.inputWorklet.connect(this.muteGain);
+    this.muteGain.connect(this.inputContext.destination);
+  }
+
+  private async openSocket(isInitialConnection: boolean): Promise<void> {
+    if (this.stopped) throw new Error("Voice connection cancelled.");
+    const generation = this.connectionGeneration;
+    this.setupComplete = false;
+    this.audioInputEnabled = false;
+    this.callbacks.onStatus("connecting", isInitialConnection ? "Connecting to Mark’s live voice…" : "Reconnecting to Mark’s live voice…");
+
+    const token = await markApi.request<LiveTokenResponse>("/v1/voice/live-token", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    if (this.stopped || generation !== this.connectionGeneration) throw new Error("Voice connection cancelled.");
+
+    const socket = new WebSocket(`${LIVE_SOCKET_URL}?access_token=${encodeURIComponent(token.token)}`);
+    this.socket = socket;
+    let failureHandled = false;
+    let setupReceived = false;
+
+    await new Promise<void>((resolve, reject) => {
+      this.setupResolve = resolve;
+      this.setupReject = reject;
+      this.setupTimeout = window.setTimeout(() => {
+        failureHandled = true;
+        this.rejectSetup(new Error("Mark’s live voice connection timed out. Please try again."));
+        this.handleConnectionFailure(socket, "Gemini Live setup timed out.", true);
+      }, SETUP_TIMEOUT_MS);
+
+      socket.onopen = () => {
+        if (this.stopped || generation !== this.connectionGeneration || socket.readyState !== WebSocket.OPEN) return;
+        try {
+          socket.send(JSON.stringify({ setup: token.setup }));
+        } catch {
+          failureHandled = true;
+          this.rejectSetup(new Error("Gemini Live setup could not be sent."));
+          this.handleConnectionFailure(socket, "Gemini Live setup could not be sent.", setupReceived);
+        }
+      };
+      socket.onmessage = event => {
+        void this.handleSocketMessage(event.data, socket, () => {
+          setupReceived = true;
+        });
+      };
+      socket.onerror = () => {
+        if (failureHandled) return;
+        failureHandled = true;
+        const message = "Could not connect to Gemini Live. Check the API’s Gemini Live access and try again.";
+        this.rejectSetup(new Error(message));
+        this.handleConnectionFailure(socket, message, setupReceived);
+      };
+      socket.onclose = event => {
+        if (failureHandled && !setupReceived) return;
+        failureHandled = true;
+        const message = `Gemini Live connection closed (${event.code}${event.reason ? `: ${event.reason}` : ""}).`;
+        this.rejectSetup(new Error(message));
+        this.handleConnectionFailure(socket, message, setupReceived);
+      };
+    });
+  }
+
+  private async handleSocketMessage(data: unknown, socket: WebSocket, onSetup: () => void): Promise<void> {
+    if (this.stopped || this.socket !== socket) return;
     try {
       let raw: string;
       if (typeof data === "string") raw = data;
       else if (data instanceof Blob) raw = await data.text();
       else if (data instanceof ArrayBuffer) raw = new TextDecoder().decode(data);
+      else if (ArrayBuffer.isView(data)) raw = new TextDecoder().decode(data);
       else return;
+      if (this.stopped || this.socket !== socket) return;
       const message = JSON.parse(raw) as LiveServerMessage;
 
       if (message.error) {
-        const detail = typeof message.error === "string" ? message.error : message.error.message;
-        this.failConnection(new Error(detail || "Gemini Live returned an error."));
+        const detail = serverErrorMessage(message.error);
+        this.handleConnectionFailure(socket, detail, this.setupComplete);
         return;
       }
 
       if (message.setupComplete) {
         this.setupComplete = true;
         this.audioInputEnabled = true;
-        if (this.setupTimeout !== undefined) window.clearTimeout(this.setupTimeout);
-        this.setupTimeout = undefined;
+        this.reconnectAttempt = 0;
+        onSetup();
+        this.clearSetupTimer();
         this.setupResolve?.();
         this.setupResolve = null;
         this.setupReject = null;
@@ -235,11 +283,13 @@ export class LiveVoiceClient {
         this.callbacks.onStatus("listening", "Listening…");
       }
 
-      const server = message.serverContent;
-      if (!server) {
-        if (message.goAway) this.callbacks.onStatus("listening", "This voice session is about to end. Stop and reconnect to continue.");
+      if (message.goAway) {
+        this.handleConnectionFailure(socket, "Gemini Live requested a new session.", true);
         return;
       }
+
+      const server = message.serverContent;
+      if (!server) return;
 
       if (server.interimInputTranscription?.text) {
         this.currentInterimText = server.interimInputTranscription.text.trim();
@@ -282,7 +332,7 @@ export class LiveVoiceClient {
         if (this.playbackSources.size === 0) this.callbacks.onStatus("listening", "Listening…");
       }
     } catch {
-      this.failConnection(new Error("Mark’s live voice message could not be processed. End the session and try again."));
+      this.handleConnectionFailure(socket, "Mark’s live voice message could not be processed.", this.setupComplete);
     }
   }
 
@@ -292,15 +342,58 @@ export class LiveVoiceClient {
     try {
       socket.send(JSON.stringify({
         realtimeInput: {
-          audio: {
-            data: encodeBase64(frame.buffer),
-            mimeType: LIVE_PCM_MIME,
-          },
+          audio: { data: encodeBase64(frame.buffer), mimeType: LIVE_PCM_MIME },
         },
       }));
     } catch {
-      this.failConnection(new Error("Microphone audio could not be sent to Gemini Live."));
+      this.handleConnectionFailure(socket, "Microphone audio could not be sent to Gemini Live.", this.setupComplete);
     }
+  }
+
+  private handleConnectionFailure(socket: WebSocket, message: string, hadSetup: boolean): void {
+    if (this.stopped || this.socket !== socket) return;
+    this.audioInputEnabled = false;
+    this.setupComplete = false;
+    this.clearSetupTimer();
+    this.detachSocket(socket);
+    if (this.socket === socket) this.socket = null;
+    try { if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) socket.close(); } catch { /* Already closing. */ }
+
+    if (!hadSetup) {
+      this.setupReject?.(new Error(message));
+      this.setupReject = null;
+      this.setupResolve = null;
+      return;
+    }
+    this.callbacks.onError(message);
+    this.scheduleReconnect(message);
+  }
+
+  private scheduleReconnect(reason: string): void {
+    if (this.stopped || this.reconnectTimer !== undefined) return;
+    if (this.reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) {
+      this.stopped = true;
+      this.cleanup();
+      this.callbacks.onEnded("Live voice could not reconnect. Please start a new voice session.");
+      return;
+    }
+
+    this.reconnectAttempt += 1;
+    const delay = Math.min(
+      INITIAL_RECONNECT_DELAY_MS * (2 ** (this.reconnectAttempt - 1)),
+      MAX_RECONNECT_DELAY_MS,
+    );
+    const generation = this.connectionGeneration;
+    this.callbacks.onStatus("connecting", `${reason} Reconnecting in ${Math.ceil(delay / 1000)}s…`);
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = undefined;
+      if (this.stopped || generation !== this.connectionGeneration) return;
+      void this.openSocket(false).catch(error => {
+        if (this.stopped) return;
+        this.callbacks.onError(error instanceof Error ? error.message : "Live voice reconnect failed.");
+        this.scheduleReconnect(error instanceof Error ? error.message : "Live voice reconnect failed.");
+      });
+    }, delay);
   }
 
   private playPcmAudio(base64: string, sampleRate: number): void {
@@ -330,10 +423,10 @@ export class LiveVoiceClient {
       };
       void this.outputContext.resume().then(() => {
         if (!this.stopped && this.playbackSources.has(source)) source.start(startAt);
-      }).catch(() => this.failConnection(new Error("Audio playback is unavailable in this browser.")));
+      }).catch(() => this.handleConnectionFailure(this.socket!, "Audio playback is unavailable in this browser.", this.setupComplete));
       this.callbacks.onStatus("speaking", "Mark is speaking. You can interrupt him by talking.");
     } catch {
-      this.failConnection(new Error("Mark’s audio response could not be played."));
+      if (this.socket) this.handleConnectionFailure(this.socket, "Mark’s audio response could not be played.", this.setupComplete);
     }
   }
 
@@ -372,40 +465,36 @@ export class LiveVoiceClient {
     this.notifyTranscript();
   }
 
-  private failBeforeSetup(error: Error): void {
-    if (this.setupTimeout !== undefined) window.clearTimeout(this.setupTimeout);
-    this.setupTimeout = undefined;
+  private rejectSetup(error: Error): void {
+    this.clearSetupTimer();
     this.setupReject?.(error);
     this.setupReject = null;
     this.setupResolve = null;
-    this.stopped = true;
-    this.socket?.close();
-    this.cleanup();
   }
 
-  private failConnection(error: Error): void {
-    if (this.stopped) return;
-    if (!this.setupComplete) {
-      this.failBeforeSetup(error);
-      return;
-    }
-    this.callbacks.onError(error.message);
-    this.finishFromRemote(error.message);
+  private clearSetupTimer(): void {
+    if (this.setupTimeout !== undefined) window.clearTimeout(this.setupTimeout);
+    this.setupTimeout = undefined;
   }
 
-  private finishFromRemote(message: string): void {
-    if (this.stopped) return;
-    if (this.turnCompleteSeen) this.finalizeTurn();
-    this.stopped = true;
-    this.cleanup();
-    this.callbacks.onEnded(message);
+  private cancelReconnect(): void {
+    if (this.reconnectTimer !== undefined) window.clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+  }
+
+  private detachSocket(socket: WebSocket): void {
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onerror = null;
+    socket.onclose = null;
   }
 
   private cleanup(): void {
     this.audioInputEnabled = false;
-    if (this.setupTimeout !== undefined) window.clearTimeout(this.setupTimeout);
+    this.setupComplete = false;
+    this.clearSetupTimer();
+    this.cancelReconnect();
     if (this.finalizeTimeout !== undefined) window.clearTimeout(this.finalizeTimeout);
-    this.setupTimeout = undefined;
     this.finalizeTimeout = undefined;
     this.clearPlayback();
     if (this.inputWorklet) {
